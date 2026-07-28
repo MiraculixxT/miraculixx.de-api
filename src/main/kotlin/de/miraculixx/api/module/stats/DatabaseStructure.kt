@@ -1,4 +1,4 @@
-package de.miraculixx.api.stats
+package de.miraculixx.api.module.stats
 
 import de.miraculixx.api.data.DatabaseCredentials
 import io.ktor.utils.io.InternalAPI

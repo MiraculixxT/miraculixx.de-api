@@ -1,4 +1,4 @@
-package de.miraculixx.api.stats.ig
+package de.miraculixx.api.module.stats.ig
 
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable

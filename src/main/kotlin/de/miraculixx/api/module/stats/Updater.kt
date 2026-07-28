@@ -1,7 +1,7 @@
-package de.miraculixx.api.stats
+package de.miraculixx.api.module.stats
 
-import de.miraculixx.api.stats.ig.Gathering
-import de.miraculixx.api.stats.ig.SQLInstant
+import de.miraculixx.api.module.stats.ig.Gathering
+import de.miraculixx.api.module.stats.ig.SQLInstant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob

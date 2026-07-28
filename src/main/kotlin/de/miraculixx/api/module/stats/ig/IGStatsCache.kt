@@ -1,4 +1,4 @@
-package de.miraculixx.api.stats.ig
+package de.miraculixx.api.module.stats.ig
 
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong

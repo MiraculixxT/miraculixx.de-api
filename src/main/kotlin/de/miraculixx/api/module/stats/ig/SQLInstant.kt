@@ -1,15 +1,17 @@
-package de.miraculixx.api.stats.ig
+package de.miraculixx.api.module.stats.ig
 
 import de.miraculixx.api.data.databaseCredentials
 import de.miraculixx.api.json
-import de.miraculixx.api.stats.DatabaseStructure
-import de.miraculixx.api.stats.Updater
+import de.miraculixx.api.module.stats.DatabaseStructure
+import de.miraculixx.api.module.stats.Updater
 import io.ktor.utils.io.InternalAPI
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.encodeToString
 import java.net.URI
+import java.sql.PreparedStatement
 import java.sql.Timestamp
+import java.sql.Types
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -404,7 +406,7 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
         else GameHistoryData(name = name!!, type = type!!, url = url!!, points = points)
     }
 
-    private fun java.sql.PreparedStatement.setAny(index: Int, value: Any) {
+    private fun PreparedStatement.setAny(index: Int, value: Any) {
         when (value) {
             is Timestamp -> setTimestamp(index, value)
             is String -> setString(index, value)
@@ -480,7 +482,7 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
                     statement.setBoolean(9, isGiftcard(game))
                     statement.setBoolean(10, game.stock)
                     if (game.steam_id > 0) statement.setInt(11, game.steam_id)
-                    else statement.setNull(11, java.sql.Types.INTEGER)
+                    else statement.setNull(11, Types.INTEGER)
                     statement.addBatch()
                 }
                 statement.executeBatch()

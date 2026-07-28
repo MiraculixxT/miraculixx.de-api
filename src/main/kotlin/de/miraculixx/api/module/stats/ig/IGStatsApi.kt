@@ -1,4 +1,4 @@
-package de.miraculixx.api.stats.ig
+package de.miraculixx.api.module.stats.ig
 
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode

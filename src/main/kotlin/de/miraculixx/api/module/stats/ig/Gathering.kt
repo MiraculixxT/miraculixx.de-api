@@ -1,18 +1,12 @@
-package de.miraculixx.api.stats.ig
+package de.miraculixx.api.module.stats.ig
 
 import de.miraculixx.api.client
-import de.miraculixx.api.data.apiKeys
-import de.miraculixx.api.stats.Updater
+import de.miraculixx.api.module.stats.Updater
 import io.ktor.client.call.body
 import io.ktor.client.request.header
-import io.ktor.client.request.parameter
 import io.ktor.client.request.post
-import io.ktor.client.request.setBody
-import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.isSuccess
-import kotlinx.coroutines.delay
-import kotlin.time.Duration.Companion.milliseconds
 
 object Gathering {
 

@@ -1,6 +1,6 @@
 package de.miraculixx.api.stats.ig
 
-import kotlinx.serialization.decodeFromString
+import de.miraculixx.api.module.stats.ig.IGHitResponse
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals

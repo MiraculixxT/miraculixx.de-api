@@ -1,9 +1,9 @@
 package de.miraculixx.api.routes
 
 import de.miraculixx.api.data.Authentication
-import de.miraculixx.api.stats.ig.IGStatsApi
-import de.miraculixx.api.stats.Updater
-import de.miraculixx.api.stats.ig.IGStatsCache
+import de.miraculixx.api.module.stats.ig.IGStatsApi
+import de.miraculixx.api.module.stats.Updater
+import de.miraculixx.api.module.stats.ig.IGStatsCache
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.request.header
 import io.ktor.server.response.respond
