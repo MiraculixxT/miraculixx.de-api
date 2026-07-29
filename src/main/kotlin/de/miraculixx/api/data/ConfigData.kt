@@ -5,7 +5,8 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class APIKeys(
     val ig_key: String = "<key>",
-    val ig_id: String = "<id>"
+    val ig_id: String = "<id>",
+    val cf_key: String = "<key>"
 )
 
 @Serializable

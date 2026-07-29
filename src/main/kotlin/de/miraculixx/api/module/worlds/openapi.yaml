@@ -1,0 +1,205 @@
+openapi: 3.1.0
+info:
+  title: Miraculixx Worlds API
+  version: 1.0.0
+  description: |
+    Discovery API for the Worlds mod.
+
+    ## CurseForge proxy
+    `GET /worlds/curseforge/search` and `GET /worlds/curseforge/detail/{id}` are thin, key-hiding
+    proxies in front of `https://api.curseforge.com/v1`. The CurseForge API key is server side
+    only, clients never see it. Upstream results are cached for 1 hour per parameter combination;
+    reducing upstream calls is prioritised over freshness. The search is hardcoded to
+    `gameId=432` (Minecraft) and `classId=17` (Worlds).
+
+    Response bodies are the **unmodified CurseForge payloads**, so their schemas are documented as
+    free form here. See the official CurseForge docs for the mod schema:
+    https://docs.curseforge.com/rest-api/#search-mods
+servers:
+  - url: https://api.miraculixx.de
+    description: Production
+paths:
+  /worlds/curseforge/search:
+    get:
+      summary: Search Minecraft worlds on CurseForge
+      operationId: getWorldsCurseForgeSearch
+      parameters:
+        - name: q
+          in: query
+          required: false
+          description: Free text search over project name and author. Empty or omitted returns the unfiltered listing.
+          schema:
+            type: string
+            default: ''
+        - name: index
+          in: query
+          required: false
+          description: Zero based offset of the first result. `index + limit` must not exceed 10000.
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          required: false
+          description: Page size. Values above 50 are clamped to 50 (upstream maximum).
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 50
+            default: 20
+        - name: sortBy
+          in: query
+          required: false
+          description: |
+            Sort mode. Mapped onto CurseForge `sortField`/`sortOrder`:
+            - `downloads` -> `sortField=6` (TotalDownloads), `sortOrder=desc`
+            - `date` -> `sortField=3` (LastUpdated), `sortOrder=desc`
+            - `relevancy` -> `sortField=4` (Name), `sortOrder=asc` — CurseForge has no relevancy
+              sort field in the REST API, it only exists in the web UI.
+          schema:
+            type: string
+            enum: [downloads, date, relevancy]
+            default: relevancy
+        - name: filterCategory
+          in: query
+          required: false
+          description: |
+            CurseForge category id, forwarded as `categoryId`. Omit for all categories.
+            Ids of the Worlds class (verified live 2026-07-29):
+            248 adventure, 249 creation, 250 game-map, 251 parkour, 252 puzzle, 253 survival,
+            4464 modded-world. An unknown id is not an error upstream, it just yields 0 results.
+          schema:
+            type: integer
+            format: int32
+            example: 248
+        - name: filterVersion
+          in: query
+          required: false
+          description: |
+            Comma separated Minecraft version strings, forwarded as `gameVersions=["a","b"]`.
+            Matching is **exact and OR-ed**: `1.21` does not include worlds tagged only `1.21.1`,
+            list every patch level the client wants. Unknown version strings are not an error
+            upstream, they simply match nothing. The CurseForge docs claim a maximum of 4 values,
+            live testing shows more are accepted and applied, so no limit is imposed here.
+          schema:
+            type: string
+            example: "1.21.1,1.21.4"
+      responses:
+        '200':
+          description: Verbatim CurseForge search response
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: "public, max-age=3600"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CurseForgeSearchResponse'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '502':
+          $ref: '#/components/responses/ErrorResponse'
+  /worlds/curseforge/detail/{id}:
+    get:
+      summary: Fetch a single CurseForge world including its readme
+      operationId: getWorldsCurseForgeDetail
+      description: |
+        Merges two upstream calls, both cached together for 1 hour:
+        `GET /v1/mods/{id}` and `GET /v1/mods/{id}/description`.
+        `data` is the CurseForge mod object verbatim, `description` the readme HTML.
+        The download link lives in `data.latestFiles[].downloadUrl` — CurseForge returns it as
+        `null` when the project sets `allowModDistribution: false`, that is upstream policy.
+        The id is not checked against `classId=17`, so a non world project id resolves too.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: CurseForge project id (the numeric `id` from the search response).
+          schema:
+            type: integer
+            format: int32
+            example: 224139
+      responses:
+        '200':
+          description: Merged CurseForge detail payload
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: "public, max-age=3600"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CurseForgeDetailResponse'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '502':
+          $ref: '#/components/responses/ErrorResponse'
+components:
+  responses:
+    ErrorResponse:
+      description: Error envelope
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+  schemas:
+    CurseForgeSearchResponse:
+      type: object
+      description: Passed through unchanged from CurseForge.
+      properties:
+        data:
+          type: array
+          description: CurseForge `Mod` objects.
+          items:
+            type: object
+            additionalProperties: true
+        pagination:
+          type: object
+          properties:
+            index:
+              type: integer
+              format: int32
+            pageSize:
+              type: integer
+              format: int32
+            resultCount:
+              type: integer
+              format: int32
+            totalCount:
+              type: integer
+              format: int32
+      additionalProperties: true
+    CurseForgeDetailResponse:
+      type: object
+      description: CurseForge mod object plus its readme, both passed through unchanged.
+      properties:
+        data:
+          type: object
+          description: CurseForge `Mod` object, including `latestFiles[].downloadUrl`.
+          additionalProperties: true
+        description:
+          type: string
+          description: Readme HTML as returned by `GET /v1/mods/{id}/description`.
+      additionalProperties: true
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          $ref: '#/components/schemas/ErrorDetail'
+    ErrorDetail:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum: [invalid_query, not_found, upstream_error]
+        message:
+          type: string

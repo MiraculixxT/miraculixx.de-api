@@ -20,5 +20,6 @@ fun Application.configureRouting() {
         routingAuthentication()
         routingIOT()
         routingStats()
+        routingWorlds()
     }
 }
