@@ -103,10 +103,10 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
     suspend fun fetchOverview(request: OverviewRequest): List<OverviewPoint> {
         ensureReadIndexes()
 
-        val bucketExpression = when (request.interval) {
-            Interval.Day -> "DATE(p.snapshot_ts)"
-            Interval.Week -> "YEARWEEK(p.snapshot_ts, 1)"
-            Interval.Month -> "DATE_FORMAT(p.snapshot_ts, '%Y-%m')"
+        fun bucket(alias: String) = when (request.interval) {
+            Interval.Day -> "CAST(DATE($alias.snapshot_ts) AS CHAR)"
+            Interval.Week -> "CAST(YEARWEEK($alias.snapshot_ts, 1) AS CHAR)"
+            Interval.Month -> "DATE_FORMAT($alias.snapshot_ts, '%Y-%m')"
         }
 
         val where = mutableListOf<String>()
@@ -132,21 +132,32 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
             if (!request.includeGiftcard) where += "m.giftcard = false"
         }
 
+        // Days per bucket, so compacted weeks and week/month buckets report games per day, not rows
+        val daysPerBucket = mutableMapOf<String, Int>()
+        buildStatement("SELECT ${bucket("s")} AS bucket, SUM(s.samples) AS days FROM snapshot_stats s WHERE s.snapshot_ts >= ? AND s.snapshot_ts < ? GROUP BY bucket").use { statement ->
+            statement.setTimestamp(1, fromTs)
+            statement.setTimestamp(2, toExclusiveTs)
+            statement.executeQuery().use { rs ->
+                while (rs.next()) daysPerBucket[rs.getString("bucket")] = rs.getInt("days")
+            }
+        }
+
         val sql =
             """
                 SELECT
+                    ${bucket("p")} AS bucket,
                     MAX(p.snapshot_ts) AS snapshot_ts,
-                    COUNT(*) AS game_count,
-                    COALESCE(AVG(p.discount), 0) AS avg_discount,
+                    SUM(p.samples) AS game_days,
+                    COALESCE(SUM(p.discount * p.samples) / NULLIF(SUM(p.samples), 0), 0) AS avg_discount,
                     COALESCE(MIN(NULLIF(p.discount, 0)), 0) AS min_discount,
                     COALESCE(MAX(p.discount), 0) AS max_discount,
-                    COALESCE(AVG(p.abs_discount), 0) AS avg_abs_discount,
+                    COALESCE(SUM(p.abs_discount * p.samples) / NULLIF(SUM(p.samples), 0), 0) AS avg_abs_discount,
                     COALESCE(MIN(NULLIF(p.abs_discount, 0)), 0) AS min_abs_discount,
                     COALESCE(MAX(p.abs_discount), 0) AS max_abs_discount
                 FROM snapshot_prices p
                 JOIN game_meta m ON m.id = p.id
                 WHERE ${where.joinToString(" AND ")}
-                GROUP BY $bucketExpression
+                GROUP BY bucket
                 ORDER BY snapshot_ts
             """.trimIndent()
 
@@ -155,9 +166,10 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
             args.forEachIndexed { index, value -> statement.setAny(index + 1, value) }
             statement.executeQuery().use { rs ->
                 while (rs.next()) {
+                    val days = daysPerBucket[rs.getString("bucket")]?.coerceAtLeast(1) ?: 1
                     points += OverviewPoint(
                         snapshotTs = rs.getTimestamp("snapshot_ts").toInstant().toString(),
-                        gameCount = rs.getInt("game_count"),
+                        gameCount = Math.round(rs.getDouble("game_days") / days).toInt(),
                         avgDiscount = rs.getDouble("avg_discount"),
                         minDiscount = rs.getInt("min_discount"),
                         maxDiscount = rs.getInt("max_discount"),
@@ -347,11 +359,12 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
                 ORDER BY snapshot_ts DESC
                 LIMIT 1
             """.trimIndent()
-        return buildStatement(sql).use { statement ->
+        val daily = buildStatement(sql).use { statement ->
             statement.setTimestamp(1, start)
             statement.setTimestamp(2, end)
             statement.executeQuery().use { rs -> if (rs.next()) rs.getTimestamp("snapshot_ts") else null }
         }
+        return daily ?: exactSnapshot(Timestamp.from(Availability.weekStart(date).atStartOfDay(zone).toInstant()))
     }
 
     @OptIn(InternalAPI::class)
@@ -372,7 +385,7 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
         }
 
         val sql = """
-            SELECT p.snapshot_ts, m.name, m.type, m.url, p.retail, p.price, p.discount, p.abs_discount
+            SELECT p.snapshot_ts, m.name, m.type, m.url, p.retail, p.price, p.discount, p.abs_discount, p.samples
             FROM snapshot_prices p
             JOIN game_meta m ON m.id = p.id
             WHERE ${where.joinToString(" AND ")}
@@ -397,13 +410,122 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
                         price = rs.getDouble("price"),
                         retail = rs.getDouble("retail"),
                         discount = rs.getInt("discount"),
-                        absDiscount = rs.getDouble("abs_discount")
+                        absDiscount = rs.getDouble("abs_discount"),
+                        samples = rs.getInt("samples")
                     )
                 }
             }
         }
-        return if (points.isEmpty()) null
-        else GameHistoryData(name = name!!, type = type!!, url = url!!, points = points)
+        if (points.isEmpty()) return null
+
+        val snapshots = mutableListOf<Availability.Snapshot>()
+        val statsSql = "SELECT snapshot_ts, samples FROM snapshot_stats WHERE snapshot_ts >= ?" + if (request.to != null) " AND snapshot_ts < ?" else ""
+        buildStatement("$statsSql ORDER BY snapshot_ts").use { statement ->
+            statement.setTimestamp(1, Timestamp.from(Instant.parse(points.first().snapshotTs)))
+            request.to?.let { statement.setTimestamp(2, Timestamp.from(it.plusDays(1).atStartOfDay(zone).toInstant())) }
+            statement.executeQuery().use { rs ->
+                while (rs.next()) snapshots += Availability.Snapshot(rs.getTimestamp("snapshot_ts").toInstant(), rs.getInt("samples"))
+            }
+        }
+        val inStock = points.associate { Instant.parse(it.snapshotTs) to it.samples }
+        return GameHistoryData(name = name!!, type = type!!, url = url!!, points = points, availability = Availability.spans(snapshots, inStock))
+    }
+
+    @OptIn(InternalAPI::class)
+    suspend fun compactOldSnapshots(keepDailyDays: Long = 30) {
+        val zone = ZoneId.systemDefault()
+        val cutoff = Availability.weekStart(LocalDate.now(zone).minusDays(keepDailyDays))
+        val snapshots = mutableListOf<LocalDateTime>()
+        buildStatement("SELECT snapshot_ts FROM snapshot_stats WHERE snapshot_ts < ? ORDER BY snapshot_ts").use { statement ->
+            statement.setTimestamp(1, Timestamp.valueOf(cutoff.atStartOfDay()))
+            statement.executeQuery().use { rs ->
+                while (rs.next()) snapshots += rs.getTimestamp("snapshot_ts").toLocalDateTime()
+            }
+        }
+
+        val weeks = Availability.weeksToCompact(snapshots)
+        if (weeks.isEmpty()) return logger.info("IG compaction: nothing to compact before {}", cutoff)
+        var compacted = 0
+        weeks.forEach { week -> if (compactWeek(week)) compacted++ }
+        IGStatsCache.invalidateAll()
+        logger.info("IG compaction: merged {}/{} weeks before {} into weekly rows", compacted, weeks.size, cutoff)
+    }
+
+    @OptIn(InternalAPI::class)
+    private suspend fun compactWeek(week: LocalDate): Boolean {
+        val start = Timestamp.valueOf(week.atStartOfDay())
+        val end = Timestamp.valueOf(week.plusWeeks(1).atStartOfDay())
+        fun PreparedStatement.bindWeek(withTarget: Boolean) = apply {
+            var i = 1
+            if (withTarget) setTimestamp(i++, start)
+            setTimestamp(i++, start)
+            setTimestamp(i, end)
+        }
+
+        buildStatement("START TRANSACTION").use { it.execute() }
+        return try {
+            // Sources include an existing Monday row, so weighting by samples keeps re-runs exact
+            buildStatement(
+                """
+                    INSERT INTO snapshot_prices (snapshot_ts, id, price, retail, discount, samples)
+                    SELECT ?, id,
+                        ROUND(SUM(price * samples) / SUM(samples), 2),
+                        ROUND(SUM(retail * samples) / SUM(samples), 2),
+                        ROUND(SUM(discount * samples) / SUM(samples)),
+                        SUM(samples)
+                    FROM snapshot_prices
+                    WHERE snapshot_ts >= ? AND snapshot_ts < ?
+                    GROUP BY id
+                    ON DUPLICATE KEY UPDATE
+                        price = VALUES(price),
+                        retail = VALUES(retail),
+                        discount = VALUES(discount),
+                        samples = VALUES(samples)
+                """.trimIndent()
+            ).use { it.bindWeek(true).executeUpdate() }
+
+            buildStatement(
+                """
+                    INSERT INTO snapshot_stats (
+                        snapshot_ts, game_count, game_listed,
+                        avg_discount, min_discount, max_discount,
+                        avg_abs_discount, min_abs_discount, max_abs_discount, samples
+                    )
+                    SELECT ?,
+                        ROUND(SUM(game_count * samples) / SUM(samples)),
+                        ROUND(SUM(game_listed * samples) / SUM(samples)),
+                        COALESCE(SUM(avg_discount * game_count * samples) / NULLIF(SUM(game_count * samples), 0), 0),
+                        COALESCE(MIN(NULLIF(min_discount, 0)), 0),
+                        MAX(max_discount),
+                        COALESCE(SUM(avg_abs_discount * game_count * samples) / NULLIF(SUM(game_count * samples), 0), 0),
+                        COALESCE(MIN(NULLIF(min_abs_discount, 0)), 0),
+                        MAX(max_abs_discount),
+                        SUM(samples)
+                    FROM snapshot_stats
+                    WHERE snapshot_ts >= ? AND snapshot_ts < ?
+                    ON DUPLICATE KEY UPDATE
+                        game_count = VALUES(game_count),
+                        game_listed = VALUES(game_listed),
+                        avg_discount = VALUES(avg_discount),
+                        min_discount = VALUES(min_discount),
+                        max_discount = VALUES(max_discount),
+                        avg_abs_discount = VALUES(avg_abs_discount),
+                        min_abs_discount = VALUES(min_abs_discount),
+                        max_abs_discount = VALUES(max_abs_discount),
+                        samples = VALUES(samples)
+                """.trimIndent()
+            ).use { it.bindWeek(true).executeUpdate() }
+
+            val deleted = buildStatement("DELETE FROM snapshot_prices WHERE snapshot_ts > ? AND snapshot_ts < ?").use { it.bindWeek(false).executeUpdate() }
+            buildStatement("DELETE FROM snapshot_stats WHERE snapshot_ts > ? AND snapshot_ts < ?").use { it.bindWeek(false).executeUpdate() }
+            buildStatement("COMMIT").use { it.execute() }
+            logger.info("IG compaction: week {} merged, {} daily price rows removed", week, deleted)
+            true
+        } catch (exception: Exception) {
+            runCatching { buildStatement("ROLLBACK").use { it.execute() } }
+            logger.error("IG compaction failed for week {}", week, exception)
+            false
+        }
     }
 
     private fun PreparedStatement.setAny(index: Int, value: Any) {

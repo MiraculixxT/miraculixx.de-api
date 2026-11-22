@@ -51,6 +51,11 @@ object Updater {
         } catch (exception: Exception) {
             logger.error(">> Daily stats update failed", exception)
         }
+        try {
+            SQLInstant.compactOldSnapshots()
+        } catch (exception: Exception) {
+            logger.error(">> IG snapshot compaction failed", exception)
+        }
     }
 
     private fun nextRunAtOne(now: ZonedDateTime): ZonedDateTime {

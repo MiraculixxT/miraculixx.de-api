@@ -124,7 +124,16 @@ data class GameHistoryPoint(
     val price: Double,
     val retail: Double,
     val discount: Int,
-    val absDiscount: Double
+    val absDiscount: Double,
+    val samples: Int
+)
+
+@Serializable
+data class AvailabilitySpan(
+    val from: String,
+    val to: String,
+    val inStock: Int,
+    val tracked: Int
 )
 
 @Serializable
@@ -133,14 +142,16 @@ data class GameHistoryResponse(
     val name: String,
     val type: String,
     val url: String,
-    val points: List<GameHistoryPoint>
+    val points: List<GameHistoryPoint>,
+    val availability: List<AvailabilitySpan>
 )
 
 data class GameHistoryData(
     val name: String,
     val type: String,
     val url: String,
-    val points: List<GameHistoryPoint>
+    val points: List<GameHistoryPoint>,
+    val availability: List<AvailabilitySpan>
 )
 
 data class OverviewRequest(
@@ -339,7 +350,8 @@ object IGStatsApi {
             name = data.name,
             type = data.type,
             url = data.url,
-            points = data.points
+            points = data.points,
+            availability = data.availability
         )
 
         call.response.headers.append(HttpHeaders.CacheControl, "public, max-age=120")

@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS snapshot_prices (
     retail          DOUBLE      NOT NULL,
     discount        INT         NOT NULL,
     abs_discount    DOUBLE AS (retail - price) STORED,
+    -- in-stock daily snapshots merged into this row (>1 once compacted into a week)
+    samples         SMALLINT    NOT NULL DEFAULT 1,
 
     PRIMARY KEY (snapshot_ts, id),
     INDEX idx_snapshot_prices_id                 (id),
@@ -50,6 +52,9 @@ CREATE TABLE IF NOT EXISTS snapshot_stats (
     snapshot_ts         DATETIME(3) NOT NULL,
 
     game_count          INT NOT NULL,
+    game_listed         INT NOT NULL DEFAULT 0,
+    -- daily snapshots merged into this row (>1 once compacted into a week)
+    samples             SMALLINT NOT NULL DEFAULT 1,
 
     avg_discount        DOUBLE NOT NULL,
     min_discount        INT NOT NULL,
