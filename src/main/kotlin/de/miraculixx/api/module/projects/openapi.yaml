@@ -1,0 +1,66 @@
+openapi: 3.0.3
+info:
+  title: Miraculixx Projects API
+  version: 1.0.0
+  description: Public Minecraft project statistics aggregated from Modrinth and CurseForge. Refreshed at most hourly, a failed platform keeps its last known values.
+servers:
+  - url: https://api.miraculixx.de
+paths:
+  /projects/minecraft:
+    get:
+      summary: Download totals and project list per platform
+      responses:
+        "200":
+          description: Aggregated profile
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MinecraftProjects" }
+        "502":
+          description: Both platforms unreachable and nothing cached yet
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+components:
+  schemas:
+    MinecraftProjects:
+      type: object
+      required: [downloads, projectCount, updatedAt]
+      properties:
+        downloads: { type: integer, format: int64, description: Sum over both platforms }
+        projectCount: { type: integer }
+        modrinth: { $ref: "#/components/schemas/PlatformProfile" }
+        curseforge: { $ref: "#/components/schemas/PlatformProfile" }
+        updatedAt: { type: string, format: date-time }
+    PlatformProfile:
+      type: object
+      required: [url, downloads, projectCount, projects]
+      properties:
+        url: { type: string, description: Public profile page }
+        downloads: { type: integer, format: int64 }
+        projectCount: { type: integer }
+        projects:
+          type: array
+          description: Sorted by downloads, descending
+          items: { $ref: "#/components/schemas/PlatformProject" }
+    PlatformProject:
+      type: object
+      required: [id, slug, name, summary, downloads, url, type, loaders]
+      properties:
+        id: { type: string, description: Modrinth base62 id or CurseForge numeric id }
+        slug: { type: string }
+        name: { type: string }
+        summary: { type: string }
+        icon: { type: string, nullable: true }
+        downloads: { type: integer, format: int64 }
+        url: { type: string }
+        type: { type: string, example: mod, description: "mod, plugin, datapack, resourcepack, world, modpack, shader or other" }
+        loaders: { type: array, items: { type: string } }
+        updated: { type: string, format: date-time, nullable: true }
+    ErrorEnvelope:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string }
+            message: { type: string }

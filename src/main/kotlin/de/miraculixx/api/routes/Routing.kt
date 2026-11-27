@@ -21,5 +21,6 @@ fun Application.configureRouting() {
         routingIOT()
         routingStats()
         routingWorlds()
+        routingProjects()
     }
 }
