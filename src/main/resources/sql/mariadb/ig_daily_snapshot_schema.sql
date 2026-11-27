@@ -66,3 +66,23 @@ CREATE TABLE IF NOT EXISTS snapshot_stats (
 
     PRIMARY KEY (snapshot_ts)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+-- Pre-aggregated prices per snapshot and filter group, read by /stats/ig/overview.
+-- Sums are weighted by days (samples) so compacted weeks merge exactly; mins ignore 0.
+CREATE TABLE IF NOT EXISTS snapshot_rollup (
+    snapshot_ts         DATETIME(3) NOT NULL,
+    type                VARCHAR(64) NOT NULL,
+    topseller           BOOLEAN NOT NULL,
+    preorder            BOOLEAN NOT NULL,
+    giftcard            BOOLEAN NOT NULL,
+
+    game_days           INT NOT NULL,
+    sum_discount        DOUBLE NOT NULL,
+    sum_abs_discount    DOUBLE NOT NULL,
+    min_discount        INT NULL,
+    max_discount        INT NOT NULL,
+    min_abs_discount    DOUBLE NULL,
+    max_abs_discount    DOUBLE NOT NULL,
+
+    PRIMARY KEY (snapshot_ts, type, topseller, preorder, giftcard)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;

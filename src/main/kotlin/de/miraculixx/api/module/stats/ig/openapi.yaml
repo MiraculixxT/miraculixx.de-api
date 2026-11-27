@@ -11,6 +11,7 @@ info:
     - `GameHistoryResponse.availability`: stock timeline from the game's first appearance on.
     - `OverviewPoint.gameCount` is now the average number of in-stock games per day in the bucket (week/month buckets used to sum rows).
     - `/games?snapshotTs=YYYY-MM-DD` falls back to the compacted week containing that date.
+    - `/overview` is served from a pre-aggregated rollup. The `onlyTopseller` / `includePreorder` / `includeGiftcard` / `type` filters now apply to each game's flags at snapshot time, not its current flags (snapshots before this release use the flags at migration time).
 
     ## BREAKING CHANGES in 2.0.0 (official IG API migration)
     - The underlying data model was split into stable `game_meta` + time-series `snapshot_prices`.

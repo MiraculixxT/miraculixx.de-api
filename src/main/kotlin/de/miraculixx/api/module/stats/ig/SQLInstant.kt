@@ -22,6 +22,17 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
     private val indexesEnsured = AtomicBoolean(false)
     private val categoriesSerializer = ListSerializer(String.serializer())
 
+    private data class RollupKey(val type: String, val topseller: Boolean, val preorder: Boolean, val giftcard: Boolean)
+    private const val ROLLUP_UPDATE = """
+        game_days = VALUES(game_days),
+        sum_discount = VALUES(sum_discount),
+        sum_abs_discount = VALUES(sum_abs_discount),
+        min_discount = VALUES(min_discount),
+        max_discount = VALUES(max_discount),
+        min_abs_discount = VALUES(min_abs_discount),
+        max_abs_discount = VALUES(max_abs_discount)
+    """
+
     @OptIn(InternalAPI::class)
     suspend fun ensureReadIndexes() {
         if (!indexesEnsured.compareAndSet(false, true)) return
@@ -115,21 +126,21 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
         val zone = ZoneId.systemDefault()
         val fromTs = Timestamp.from(request.from.atStartOfDay(zone).toInstant())
         val toExclusiveTs = Timestamp.from(request.to.plusDays(1).atStartOfDay(zone).toInstant())
-        where += "p.snapshot_ts >= ?"
+        where += "r.snapshot_ts >= ?"
         args += fromTs
-        where += "p.snapshot_ts < ?"
+        where += "r.snapshot_ts < ?"
         args += toExclusiveTs
 
         if (!request.type.equals("all", ignoreCase = true)) {
-            where += "m.type = ?"
+            where += "r.type = ?"
             args += request.type
         }
 
         if (request.onlyTopseller) {
-            where += "m.topseller = true"
+            where += "r.topseller = true"
         } else {
-            if (!request.includePreorder) where += "m.preorder = false"
-            if (!request.includeGiftcard) where += "m.giftcard = false"
+            if (!request.includePreorder) where += "r.preorder = false"
+            if (!request.includeGiftcard) where += "r.giftcard = false"
         }
 
         // Days per bucket, so compacted weeks and week/month buckets report games per day, not rows
@@ -145,17 +156,16 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
         val sql =
             """
                 SELECT
-                    ${bucket("p")} AS bucket,
-                    MAX(p.snapshot_ts) AS snapshot_ts,
-                    SUM(p.samples) AS game_days,
-                    COALESCE(SUM(p.discount * p.samples) / NULLIF(SUM(p.samples), 0), 0) AS avg_discount,
-                    COALESCE(MIN(NULLIF(p.discount, 0)), 0) AS min_discount,
-                    COALESCE(MAX(p.discount), 0) AS max_discount,
-                    COALESCE(SUM(p.abs_discount * p.samples) / NULLIF(SUM(p.samples), 0), 0) AS avg_abs_discount,
-                    COALESCE(MIN(NULLIF(p.abs_discount, 0)), 0) AS min_abs_discount,
-                    COALESCE(MAX(p.abs_discount), 0) AS max_abs_discount
-                FROM snapshot_prices p
-                JOIN game_meta m ON m.id = p.id
+                    ${bucket("r")} AS bucket,
+                    MAX(r.snapshot_ts) AS snapshot_ts,
+                    SUM(r.game_days) AS game_days,
+                    COALESCE(SUM(r.sum_discount) / NULLIF(SUM(r.game_days), 0), 0) AS avg_discount,
+                    COALESCE(MIN(r.min_discount), 0) AS min_discount,
+                    COALESCE(MAX(r.max_discount), 0) AS max_discount,
+                    COALESCE(SUM(r.sum_abs_discount) / NULLIF(SUM(r.game_days), 0), 0) AS avg_abs_discount,
+                    COALESCE(MIN(r.min_abs_discount), 0) AS min_abs_discount,
+                    COALESCE(MAX(r.max_abs_discount), 0) AS max_abs_discount
+                FROM snapshot_rollup r
                 WHERE ${where.joinToString(" AND ")}
                 GROUP BY bucket
                 ORDER BY snapshot_ts
@@ -212,7 +222,23 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
         val where = mutableListOf<String>()
         val args = mutableListOf<Any>()
 
-        args += request.snapshotTs
+        // inStock=true reads the snapshot by primary key; otherwise each game's last price up to the snapshot is resolved once
+        val source = if (request.inStock == true) {
+            where += "p.snapshot_ts = ?"
+            args += request.snapshotTs
+            "FROM snapshot_prices p JOIN game_meta m ON m.id = p.id"
+        } else {
+            args += request.snapshotTs
+            if (request.inStock == false) {
+                where += "p.snapshot_ts < ?"
+                args += request.snapshotTs
+            }
+            """
+                FROM (SELECT id, MAX(snapshot_ts) AS ts FROM snapshot_prices WHERE snapshot_ts <= ? GROUP BY id) last
+                JOIN snapshot_prices p ON p.snapshot_ts = last.ts AND p.id = last.id
+                JOIN game_meta m ON m.id = last.id
+            """.trimIndent()
+        }
 
         if (!request.type.equals("all", ignoreCase = true)) {
             where += "m.type = ?"
@@ -234,10 +260,6 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
             where += "m.topseller = ?"
             args += it
         }
-        request.inStock?.let {
-            where += if (it) "p.snapshot_ts = ?" else "p.snapshot_ts < ?"
-            args += request.snapshotTs
-        }
 
         val sortColumn = when (request.sortBy) {
             GameSortField.Discount -> "p.discount"
@@ -252,29 +274,12 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
         }
         val offset = (request.page - 1) * request.pageSize
 
-        val joinClause = """
-            FROM game_meta m
-            JOIN snapshot_prices p
-              ON p.id = m.id
-             AND p.snapshot_ts = (
-                 SELECT MAX(p2.snapshot_ts)
-                 FROM snapshot_prices p2
-                 WHERE p2.id = m.id AND p2.snapshot_ts <= ?
-             )
-        """.trimIndent()
         val whereClause = if (where.isEmpty()) "" else "WHERE " + where.joinToString(" AND ")
-
-        val countSql = "SELECT COUNT(*) AS total\n$joinClause\n$whereClause"
-        val total = buildStatement(countSql).use { statement ->
-            args.forEachIndexed { index, value -> statement.setAny(index + 1, value) }
-            statement.executeQuery().use { rs ->
-                if (rs.next()) rs.getInt("total") else 0
-            }
-        }
 
         val rowsSql =
             """
                 SELECT
+                    COUNT(*) OVER () AS total,
                     p.snapshot_ts,
                     m.id,
                     m.name,
@@ -290,7 +295,7 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
                     p.price,
                     p.discount,
                     p.abs_discount
-                $joinClause
+                $source
                 $whereClause
                 ORDER BY $sortColumn $sortDirection, m.id ASC
                 LIMIT ? OFFSET ?
@@ -298,6 +303,7 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
 
         val requestedTs = request.snapshotTs
         val rows = mutableListOf<GameRow>()
+        var total = 0
         buildStatement(rowsSql).use { statement ->
             var argIndex = 1
             args.forEach { value ->
@@ -309,6 +315,7 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
 
             statement.executeQuery().use { rs ->
                 while (rs.next()) {
+                    total = rs.getInt("total")
                     val steamIdRaw = rs.getInt("steam_id")
                     val steamId = if (rs.wasNull()) null else steamIdRaw
                     val effectiveTs = rs.getTimestamp("snapshot_ts")
@@ -334,6 +341,13 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
             }
         }
 
+        // A page past the end has no row to carry the window count
+        if (rows.isEmpty() && request.page > 1) {
+            total = buildStatement("SELECT COUNT(*) AS total\n$source\n$whereClause").use { statement ->
+                args.forEachIndexed { index, value -> statement.setAny(index + 1, value) }
+                statement.executeQuery().use { rs -> if (rs.next()) rs.getInt("total") else 0 }
+            }
+        }
         return total to rows
     }
 
@@ -431,8 +445,53 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
         return GameHistoryData(name = name!!, type = type!!, url = url!!, points = points, availability = Availability.spans(snapshots, inStock))
     }
 
+    /**
+     * Builds rollup rows for snapshots that have none yet (initial migration, or a save that predates the table).
+     * Uses the current game_meta flags, as the flags at snapshot time are not stored for old snapshots.
+     */
+    @OptIn(InternalAPI::class)
+    suspend fun backfillRollup() {
+        val missing = mutableListOf<Timestamp>()
+        buildStatement(
+            "SELECT s.snapshot_ts FROM snapshot_stats s WHERE NOT EXISTS (SELECT 1 FROM snapshot_rollup r WHERE r.snapshot_ts = s.snapshot_ts) ORDER BY s.snapshot_ts"
+        ).use { statement ->
+            statement.executeQuery().use { rs -> while (rs.next()) missing += rs.getTimestamp("snapshot_ts") }
+        }
+        if (missing.isEmpty()) return
+
+        logger.info("IG rollup: backfilling {} snapshots", missing.size)
+        var done = 0
+        missing.forEach { ts ->
+            runCatching {
+                buildStatement(
+                    """
+                        INSERT INTO snapshot_rollup (
+                            snapshot_ts, type, topseller, preorder, giftcard, game_days,
+                            sum_discount, sum_abs_discount, min_discount, max_discount, min_abs_discount, max_abs_discount
+                        )
+                        SELECT p.snapshot_ts, m.type, m.topseller, m.preorder, m.giftcard, SUM(p.samples),
+                            SUM(p.discount * p.samples), SUM(p.abs_discount * p.samples),
+                            MIN(NULLIF(p.discount, 0)), MAX(p.discount), MIN(NULLIF(p.abs_discount, 0)), MAX(p.abs_discount)
+                        FROM snapshot_prices p
+                        JOIN game_meta m ON m.id = p.id
+                        WHERE p.snapshot_ts = ?
+                        GROUP BY p.snapshot_ts, m.type, m.topseller, m.preorder, m.giftcard
+                        ON DUPLICATE KEY UPDATE $ROLLUP_UPDATE
+                    """.trimIndent()
+                ).use { statement ->
+                    statement.setTimestamp(1, ts)
+                    statement.executeUpdate()
+                }
+                done++
+            }.onFailure { logger.error("IG rollup backfill failed for {}", ts, it) }
+        }
+        IGStatsCache.invalidateAll()
+        logger.info("IG rollup: backfilled {}/{} snapshots", done, missing.size)
+    }
+
     @OptIn(InternalAPI::class)
     suspend fun compactOldSnapshots(keepDailyDays: Long = 30) {
+        backfillRollup()
         val zone = ZoneId.systemDefault()
         val cutoff = Availability.weekStart(LocalDate.now(zone).minusDays(keepDailyDays))
         val snapshots = mutableListOf<LocalDateTime>()
@@ -516,8 +575,24 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
                 """.trimIndent()
             ).use { it.bindWeek(true).executeUpdate() }
 
+            buildStatement(
+                """
+                    INSERT INTO snapshot_rollup (
+                        snapshot_ts, type, topseller, preorder, giftcard, game_days,
+                        sum_discount, sum_abs_discount, min_discount, max_discount, min_abs_discount, max_abs_discount
+                    )
+                    SELECT ?, type, topseller, preorder, giftcard, SUM(game_days),
+                        SUM(sum_discount), SUM(sum_abs_discount), MIN(min_discount), MAX(max_discount), MIN(min_abs_discount), MAX(max_abs_discount)
+                    FROM snapshot_rollup
+                    WHERE snapshot_ts >= ? AND snapshot_ts < ?
+                    GROUP BY type, topseller, preorder, giftcard
+                    ON DUPLICATE KEY UPDATE $ROLLUP_UPDATE
+                """.trimIndent()
+            ).use { it.bindWeek(true).executeUpdate() }
+
             val deleted = buildStatement("DELETE FROM snapshot_prices WHERE snapshot_ts > ? AND snapshot_ts < ?").use { it.bindWeek(false).executeUpdate() }
             buildStatement("DELETE FROM snapshot_stats WHERE snapshot_ts > ? AND snapshot_ts < ?").use { it.bindWeek(false).executeUpdate() }
+            buildStatement("DELETE FROM snapshot_rollup WHERE snapshot_ts > ? AND snapshot_ts < ?").use { it.bindWeek(false).executeUpdate() }
             buildStatement("COMMIT").use { it.execute() }
             logger.info("IG compaction: week {} merged, {} daily price rows removed", week, deleted)
             true
@@ -662,6 +737,36 @@ object SQLInstant : DatabaseStructure(Updater.logger, databaseCredentials.instan
                 statement.setDouble(9, maxAbsDiscount)
                 statement.executeUpdate()
             }
+
+            // Not fatal: a missing rollup is rebuilt by backfillRollup, a lost snapshot is not
+            runCatching { buildStatement(
+                """
+                    INSERT INTO snapshot_rollup (
+                        snapshot_ts, type, topseller, preorder, giftcard, game_days,
+                        sum_discount, sum_abs_discount, min_discount, max_discount, min_abs_discount, max_abs_discount
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON DUPLICATE KEY UPDATE $ROLLUP_UPDATE
+                """.trimIndent()
+            ).use { statement ->
+                gamesInStock.groupBy { RollupKey(it.type, it.topseller, it.preorder, isGiftcard(it)) }.forEach { (key, group) ->
+                    val discounts = group.map { it.discount }
+                    val savings = group.map { (if (it.retail > 0) it.retail else it.price) - it.price }
+                    statement.setTimestamp(1, snapshotTimestamp)
+                    statement.setString(2, key.type)
+                    statement.setBoolean(3, key.topseller)
+                    statement.setBoolean(4, key.preorder)
+                    statement.setBoolean(5, key.giftcard)
+                    statement.setInt(6, group.size)
+                    statement.setDouble(7, discounts.sum().toDouble())
+                    statement.setDouble(8, savings.sum())
+                    discounts.filter { it > 0 }.minOrNull()?.let { statement.setInt(9, it) } ?: statement.setNull(9, Types.INTEGER)
+                    statement.setInt(10, discounts.max())
+                    savings.filter { it > 0.0 }.minOrNull()?.let { statement.setDouble(11, it) } ?: statement.setNull(11, Types.DOUBLE)
+                    statement.setDouble(12, savings.max())
+                    statement.addBatch()
+                }
+                statement.executeBatch()
+            } }.onFailure { logger.warn("IG rollup write failed for {}, backfill will retry", snapshotTimestamp, it) }
 
             buildStatement("COMMIT").use { it.execute() }
             IGStatsCache.invalidateAll()

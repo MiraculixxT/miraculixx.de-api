@@ -31,10 +31,23 @@ fun Routing.routingStats() {
             val token = call.request.header("Authorization") ?: return@post respondUnauthorized()
             val session = Authentication.getSession(token) ?: return@post respondUnauthorized()
             if (!admins.contains(session.id)) return@post respondUnauthorized() // Admin only
+            if (Updater.isBusy) return@post call.respond(HttpStatusCode.Conflict, "An update or compaction is already running")
             CoroutineScope(Dispatchers.Default).launch {
                 Updater.runFullUpdate()
             }
             call.respond(HttpStatusCode.OK, "Triggered full update")
+        }
+
+        // Compact snapshots older than a month into weekly rows, without scraping a new snapshot
+        post("compact") {
+            val token = call.request.header("Authorization") ?: return@post respondUnauthorized()
+            val session = Authentication.getSession(token) ?: return@post respondUnauthorized()
+            if (!admins.contains(session.id)) return@post respondUnauthorized() // Admin only
+            if (Updater.isBusy) return@post call.respond(HttpStatusCode.Conflict, "An update or compaction is already running")
+            CoroutineScope(Dispatchers.Default).launch {
+                Updater.runCompaction()
+            }
+            call.respond(HttpStatusCode.OK, "Triggered compaction")
         }
 
         post("refresh-cache") {

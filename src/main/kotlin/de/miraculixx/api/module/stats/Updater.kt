@@ -1,6 +1,7 @@
 package de.miraculixx.api.module.stats
 
 import de.miraculixx.api.module.stats.ig.Gathering
+import de.miraculixx.api.module.stats.ig.IGStatsApi
 import de.miraculixx.api.module.stats.ig.SQLInstant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -8,6 +9,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.slf4j.LoggerFactory
 import java.time.Duration
 import java.time.LocalTime
@@ -20,6 +23,9 @@ object Updater {
     val logger = LoggerFactory.getLogger("Stats")
     private val schedulerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val started = AtomicBoolean(false)
+    // Jobs share SQLInstant's single connection, so their transactions must never interleave
+    private val jobLock = Mutex()
+    val isBusy get() = jobLock.isLocked
 
     fun updateAll() {
         if (!started.compareAndSet(false, true)) {
@@ -28,6 +34,17 @@ object Updater {
         }
 
         SQLInstant
+
+        schedulerScope.launch {
+            jobLock.withLock {
+                try {
+                    SQLInstant.backfillRollup()
+                } catch (exception: Exception) {
+                    logger.error(">> IG rollup backfill failed", exception)
+                }
+                warmCache()
+            }
+        }
 
         schedulerScope.launch {
             val zone = ZoneId.systemDefault()
@@ -44,17 +61,33 @@ object Updater {
         }
     }
 
-    suspend fun runFullUpdate() {
+    suspend fun runFullUpdate() = jobLock.withLock {
         try {
             Gathering.refreshInstantGaming()
             logger.info(">> Finished daily stats update")
         } catch (exception: Exception) {
             logger.error(">> Daily stats update failed", exception)
         }
+        compactAndWarm()
+    }
+
+    suspend fun runCompaction() = jobLock.withLock { compactAndWarm() }
+
+    private suspend fun compactAndWarm() {
         try {
             SQLInstant.compactOldSnapshots()
         } catch (exception: Exception) {
             logger.error(">> IG snapshot compaction failed", exception)
+        }
+        warmCache()
+    }
+
+    private suspend fun warmCache() {
+        try {
+            IGStatsApi.warmDefaults()
+            logger.info(">> IG cache warmed")
+        } catch (exception: Exception) {
+            logger.error(">> IG cache warm-up failed", exception)
         }
     }
 

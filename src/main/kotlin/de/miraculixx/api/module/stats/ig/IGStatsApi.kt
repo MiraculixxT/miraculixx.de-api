@@ -7,7 +7,9 @@ import io.ktor.server.response.respond
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.sql.Timestamp
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 
 @Serializable
 data class ErrorEnvelope(val error: ErrorDetail)
@@ -195,19 +197,34 @@ object IGStatsApi {
         call.respond(response)
     }
 
+    private suspend fun overviewPoints(req: OverviewRequest): List<OverviewPoint> {
+        val key = listOf(req.from, req.to, req.interval.name, req.type, req.onlyTopseller, req.includePreorder, req.includeGiftcard).joinToString("|")
+        return IGStatsCache.remember("overview", key) { SQLInstant.fetchOverview(req) }
+    }
+
+    private suspend fun gamesPage(req: GamesRequest): Pair<Int, List<GameRow>> {
+        val key = listOf(
+            req.snapshotTs.time, req.type, req.search.orEmpty(), req.preorder, req.giftcard, req.topseller, req.inStock,
+            req.sortBy.name, req.sortDir.name, req.page, req.pageSize
+        ).joinToString("|")
+        return IGStatsCache.remember("games", key) { SQLInstant.fetchGames(req) }
+    }
+
+    /** Pre-computes what the frontend requests by default: the 90-day overview and page 1 of the latest snapshot. */
+    suspend fun warmDefaults() {
+        val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone)
+        overviewPoints(OverviewRequest(today.minusDays(90), today, Interval.Day, "all", onlyTopseller = false, includePreorder = false, includeGiftcard = false))
+
+        val meta = IGStatsCache.remember("meta", "all") { SQLInstant.fetchMeta() } ?: return
+        val latestDay = Instant.parse(meta.latestSnapshotTs).atZone(zone).toLocalDate()
+        val snapshotTs = SQLInstant.resolveSnapshotTimestamp(latestDay.toString()) ?: return
+        gamesPage(GamesRequest(snapshotTs, "all", null, null, null, null, null, GameSortField.Discount, SortDirection.Desc, 1, 50))
+    }
+
     suspend fun overview(call: ApplicationCall) {
         val parsed = parseOverview(call) ?: return
-        val key = listOf(
-            parsed.from.toString(),
-            parsed.to.toString(),
-            parsed.interval.name,
-            parsed.type,
-            parsed.onlyTopseller.toString(),
-            parsed.includePreorder.toString(),
-            parsed.includeGiftcard.toString()
-        ).joinToString("|")
-
-        val points = IGStatsCache.remember("overview", key) { SQLInstant.fetchOverview(parsed) }
+        val points = overviewPoints(parsed)
         val response = OverviewResponse(
             query = OverviewQuery(
                 from = parsed.from.toString(),
@@ -276,21 +293,7 @@ object IGStatsApi {
             pageSize = pageSize
         )
 
-        val key = listOf(
-            req.snapshotTs.time.toString(),
-            req.type,
-            req.search.orEmpty(),
-            req.preorder?.toString() ?: "null",
-            req.giftcard?.toString() ?: "null",
-            req.topseller?.toString() ?: "null",
-            req.inStock?.toString() ?: "null",
-            req.sortBy.name,
-            req.sortDir.name,
-            req.page.toString(),
-            req.pageSize.toString()
-        ).joinToString("|")
-
-        val payload = IGStatsCache.remember("games", key) { SQLInstant.fetchGames(req) }
+        val payload = gamesPage(req)
         val response = GamesResponse(
             query = GamesQuery(
                 snapshotTs = req.snapshotTs.toInstant().toString(),
