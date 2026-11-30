@@ -18,5 +18,6 @@ data class DatabaseCredentials(
 
 @Serializable
 data class DatabaseConfig(
-    val instant_gaming: DatabaseCredentials = DatabaseCredentials()
+    val instant_gaming: DatabaseCredentials = DatabaseCredentials(),
+    val veinminer: DatabaseCredentials = DatabaseCredentials()
 )

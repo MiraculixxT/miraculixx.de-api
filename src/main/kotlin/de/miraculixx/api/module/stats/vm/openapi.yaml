@@ -1,0 +1,140 @@
+openapi: 3.0.3
+info:
+  title: Veinminer anonymous metrics
+  version: 1.0.0
+  description: |
+    Reports from the Veinminer mod (servers incl. singleplayer) and the veinminer-client addon.
+    One snapshot per install, no history. Installs unseen for 30 days are deleted.
+    Reports are buffered and written in batches every 15 seconds, so they show up in /stats after the next cache refresh (1 hour).
+servers:
+  - url: https://api.miraculixx.de
+paths:
+  /vm/metrics/server:
+    post:
+      summary: Report a server snapshot
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ServerReport' }
+      responses:
+        '204': { description: Accepted }
+        '400': { $ref: '#/components/responses/Error' }
+        '411': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+  /vm/metrics/client:
+    post:
+      summary: Report a client snapshot
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ClientReport' }
+      responses:
+        '204': { description: Accepted }
+        '400': { $ref: '#/components/responses/Error' }
+        '411': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+  /vm/metrics/stats:
+    get:
+      summary: Aggregated stats over all active installs (cached 1 hour)
+      responses:
+        '200':
+          description: Counts, the frontend derives percentages
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Stats' }
+        '503': { $ref: '#/components/responses/Error' }
+components:
+  responses:
+    Error:
+      description: Error envelope
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: object
+                properties:
+                  code: { type: string, example: invalid_body }
+                  message: { type: string }
+  schemas:
+    InstallId:
+      type: string
+      pattern: '^[0-9a-fA-F]{16}$'
+      description: Random 64 bit id, generated once per install and kind
+    Version:
+      type: string
+      pattern: '^[0-9A-Za-z.+_-]{1,32}$'
+    Settings:
+      type: object
+      maxProperties: 64
+      description: Flattened settings (dot notation), raw values as string, null = override unset. Text settings are excluded.
+      additionalProperties:
+        type: string
+        nullable: true
+        pattern: '^[A-Za-z0-9.+_-]{0,32}$'
+      example: { cooldown: '20', mustSneak: 'off', client.overrides.cooldown: null }
+    ServerReport:
+      type: object
+      required: [id, platform, mcVersion, version, settings, groups]
+      properties:
+        id: { $ref: '#/components/schemas/InstallId' }
+        platform: { type: string, enum: [paper, folia, purpur, fabric, neoforge] }
+        integrated: { type: boolean, default: false, description: Singleplayer server }
+        mcVersion: { $ref: '#/components/schemas/Version' }
+        version: { $ref: '#/components/schemas/Version' }
+        enchantVersion: { $ref: '#/components/schemas/Version' }
+        settings: { $ref: '#/components/schemas/Settings' }
+        enchantSettings: { $ref: '#/components/schemas/Settings' }
+        groups: { type: integer, minimum: 0, maximum: 10000 }
+    ClientReport:
+      type: object
+      required: [id, platform, mcVersion, version, patterns, whitelistPatterns]
+      properties:
+        id: { $ref: '#/components/schemas/InstallId' }
+        platform: { type: string, enum: [fabric, neoforge] }
+        mcVersion: { $ref: '#/components/schemas/Version' }
+        version: { $ref: '#/components/schemas/Version' }
+        patterns: { type: integer, minimum: 0, maximum: 10000 }
+        whitelistPatterns: { type: integer, minimum: 0, description: At most patterns }
+    Counts:
+      type: object
+      additionalProperties: { type: integer }
+      description: Sorted by count descending
+    Range:
+      type: object
+      properties:
+        min: { type: integer }
+        max: { type: integer }
+        avg: { type: number }
+    SettingCounts:
+      type: object
+      description: key -> raw value ("null" = unset) -> installs. Percentage base is the sum of one key's values, older versions may lack a key.
+      additionalProperties: { $ref: '#/components/schemas/Counts' }
+    Stats:
+      type: object
+      properties:
+        generatedAt: { type: string, format: date-time }
+        servers:
+          type: object
+          properties:
+            total: { type: integer }
+            integrated: { type: integer }
+            platforms: { $ref: '#/components/schemas/Counts' }
+            mcVersions: { $ref: '#/components/schemas/Counts' }
+            versions: { $ref: '#/components/schemas/Counts' }
+            enchantVersions: { $ref: '#/components/schemas/Counts' }
+            groups: { $ref: '#/components/schemas/Range' }
+            settings: { $ref: '#/components/schemas/SettingCounts' }
+            enchantSettings: { $ref: '#/components/schemas/SettingCounts' }
+        clients:
+          type: object
+          properties:
+            total: { type: integer }
+            platforms: { $ref: '#/components/schemas/Counts' }
+            mcVersions: { $ref: '#/components/schemas/Counts' }
+            versions: { $ref: '#/components/schemas/Counts' }
+            patterns: { $ref: '#/components/schemas/Range' }
+            whitelistPatterns: { $ref: '#/components/schemas/Range' }

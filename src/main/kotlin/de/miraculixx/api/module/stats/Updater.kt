@@ -3,6 +3,9 @@ package de.miraculixx.api.module.stats
 import de.miraculixx.api.module.stats.ig.Gathering
 import de.miraculixx.api.module.stats.ig.IGStatsApi
 import de.miraculixx.api.module.stats.ig.SQLInstant
+import de.miraculixx.api.module.stats.vm.SQLVeinminer
+import de.miraculixx.api.module.stats.vm.VMIngest
+import de.miraculixx.api.module.stats.vm.VMStatsCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -34,6 +37,7 @@ object Updater {
         }
 
         SQLInstant
+        VMIngest.start(schedulerScope)
 
         schedulerScope.launch {
             jobLock.withLock {
@@ -57,6 +61,7 @@ object Updater {
                 delay(waitMillis.milliseconds)
 
                 runFullUpdate()
+                runVMCleanup()
             }
         }
     }
@@ -72,6 +77,16 @@ object Updater {
     }
 
     suspend fun runCompaction() = jobLock.withLock { compactAndWarm() }
+
+    // Own connection and lock in SQLVeinminer, independent of jobLock
+    private suspend fun runVMCleanup() {
+        try {
+            SQLVeinminer.cleanup()
+            VMStatsCache.invalidate()
+        } catch (exception: Throwable) {
+            logger.error(">> VM metrics cleanup failed", exception)
+        }
+    }
 
     private suspend fun compactAndWarm() {
         try {
