@@ -59,3 +59,13 @@ CREATE TABLE IF NOT EXISTS vm_client (
     PRIMARY KEY (id),
     INDEX idx_vm_client_last_seen (last_seen)
 ) ENGINE = InnoDB;
+
+-- Daily history, kept forever: active installs (servers + clients, seen in the last 30 days) per Minecraft version.
+-- One row per day and version (~20 versions -> ~7k rows per year), written by SQLVeinminer.snapshotMcVersions()
+CREATE TABLE IF NOT EXISTS vm_mc_history (
+    day         DATE         NOT NULL,
+    mc_version  VARCHAR(32)  NOT NULL,
+    installs    INT UNSIGNED NOT NULL,
+
+    PRIMARY KEY (day, mc_version)
+) ENGINE = InnoDB DEFAULT CHARSET = ascii COLLATE = ascii_bin;

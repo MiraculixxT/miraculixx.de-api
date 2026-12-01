@@ -82,6 +82,7 @@ object Updater {
     private suspend fun runVMCleanup() {
         try {
             SQLVeinminer.cleanup()
+            SQLVeinminer.snapshotMcVersions()
             VMStatsCache.invalidate()
         } catch (exception: Throwable) {
             logger.error(">> VM metrics cleanup failed", exception)

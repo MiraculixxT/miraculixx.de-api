@@ -223,6 +223,33 @@ object SQLVeinminer : DatabaseStructure(Updater.logger, databaseCredentials.vein
         clearCaches()
     }
 
+    /**
+     * Stores the active installs (servers + clients) per Minecraft version for the previous day, run after [cleanup].
+     * Keeps the version string, not the dict id: dict entries are deleted once unused, the history is kept forever.
+     * Idempotent, a rerun on the same day overwrites that day's numbers.
+     */
+    suspend fun snapshotMcVersions() = lock.withLock {
+        try {
+            val versions = update(
+                """
+                    INSERT INTO vm_mc_history (day, mc_version, installs)
+                    SELECT CURDATE() - INTERVAL 1 DAY, d.value, SUM(used.installs)
+                    FROM (
+                        SELECT mc_version, COUNT(*) AS installs FROM vm_server GROUP BY mc_version
+                        UNION ALL
+                        SELECT mc_version, COUNT(*) FROM vm_client GROUP BY mc_version
+                    ) used
+                    JOIN vm_dict d ON d.id = used.mc_version
+                    GROUP BY d.value
+                    ON DUPLICATE KEY UPDATE installs = VALUES(installs)
+                """.trimIndent()
+            )
+            logger.info("VM Minecraft version history updated ({} affected rows)", versions)
+        } catch (exception: Exception) {
+            logger.error("VM Minecraft version history failed", exception)
+        }
+    }
+
     @OptIn(InternalAPI::class)
     private suspend fun transaction(name: String, size: Int, block: suspend () -> Unit): Boolean = lock.withLock {
         if (profileCache.size > MAX_CACHED_PROFILES) profileCache.clear()
