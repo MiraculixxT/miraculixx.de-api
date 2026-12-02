@@ -32,6 +32,26 @@ enum class VMPlatform(val code: Int, val server: Boolean, val client: Boolean) {
     }
 }
 
+/** Documented VeinMiner defaults as reported (string form). Keys without one fall back to their most common value */
+internal val VM_DEFAULTS = mapOf(
+    "mustSneak" to "off", "cooldown" to "20", "delay" to "0", "maxChain" to "100", "needCorrectTool" to "true",
+    "searchRadius" to "1", "permissionRestricted" to "false", "mergeItemDrops" to "false",
+    "decreaseDurability" to "true", "miningSpeedModifier" to "0.0", "hungerPerBlock" to "0.0", "separateGroupMining" to "false",
+    "minEnchantLevel" to "1",
+)
+
+/** Reported but left out of the stats and the default config check */
+internal val VM_HIDDEN_SETTINGS = setOf("autoUpdate", "dontDisplayUpdatesAndIWillNotAskForSupportBeforeUpdatingISwear")
+
+/** Per player overrides the client addon may apply, unset = server value */
+internal const val VM_OVERRIDE_PREFIX = "client.overrides."
+
+internal val VM_ENCHANT_DEFAULTS = mapOf(
+    "maxLevel" to "1", "weight" to "1", "minCost" to "15", "minCostPerLevel" to "0", "maxCost" to "65", "maxCostPerLevel" to "0",
+    "anvilCost" to "7", "supportedItems" to "#minecraft:enchantable/mining", "inEnchantingTable" to "true", "tradeable" to "true",
+    "lootable" to "true", "treasure" to "false",
+)
+
 @Serializable
 data class VMServerReport(
     val id: String,
@@ -79,6 +99,10 @@ data class VMClientRow(
 @Serializable
 data class VMRange(val min: Int, val max: Int, val avg: Double)
 
+/** Servers per platform, Minecraft version and VeinMiner version */
+@Serializable
+data class VMBuild(val platform: String, val mcVersion: String, val version: String, val installs: Int)
+
 @Serializable
 data class VMServerStats(
     val total: Int,
@@ -88,6 +112,15 @@ data class VMServerStats(
     val versions: Map<String, Int>,
     val enchantVersions: Map<String, Int>,
     val groups: VMRange,
+    /** Servers whose every base setting is unset or equals its default ([settingDefaults]) */
+    val defaultConfig: Int,
+    /** Servers that set none of the client.overrides.* settings */
+    val overridesDefault: Int,
+    /** key -> default value: documented default, otherwise the most common value */
+    val settingDefaults: Map<String, String>,
+    val enchantDefaults: Map<String, String>,
+    /** Sorted by installs descending */
+    val builds: List<VMBuild>,
     /** key -> raw value ("null" = unset) -> installs. Percentage base is the sum of one key's values */
     val settings: Map<String, Map<String, Int>>,
     val enchantSettings: Map<String, Map<String, Int>>,
@@ -110,7 +143,19 @@ data class VMStatsResponse(
     val clients: VMClientStats,
 )
 
+@Serializable
+data class VMHistorySeries(val version: String, val installs: List<Int>)
+
+@Serializable
+data class VMHistoryResponse(
+    val generatedAt: String,
+    val days: List<String>,
+    /** Aligned to days, sorted by installs on the latest day */
+    val versions: List<VMHistorySeries>,
+)
+
 object VMStatsApi {
+    private val HISTORY_RANGES = setOf(30, 90, 180, 365, 3650)
     private const val MAX_BODY = 16 * 1024L
     private const val MAX_SETTINGS = 64
     private const val MAX_COUNT = 10_000
@@ -142,6 +187,21 @@ object VMStatsApi {
         }
         call.response.header(HttpHeaders.CacheControl, "public, max-age=600")
         call.respond(stats)
+    }
+
+    suspend fun history(call: ApplicationCall) {
+        val days = call.request.queryParameters["days"]?.let { raw -> raw.toIntOrNull()?.takeIf { it in HISTORY_RANGES }
+            ?: return call.respondApiError(HttpStatusCode.BadRequest, "invalid_query", "days must be one of ${HISTORY_RANGES.joinToString()}") }
+            ?: 365
+        val history = try {
+            VMStatsCache.history(days)
+        } catch (exception: Exception) {
+            Updater.logger.error("VM history computation failed", exception)
+            call.response.header(HttpHeaders.CacheControl, "no-store")
+            return call.respondApiError(HttpStatusCode.ServiceUnavailable, "unavailable", "History is currently unavailable")
+        }
+        call.response.header(HttpHeaders.CacheControl, "public, max-age=1800, stale-while-revalidate=3600")
+        call.respond(history)
     }
 
     internal fun parseId(raw: String): Long? = if (raw.length == 16) raw.toULongOrNull(16)?.toLong() else null

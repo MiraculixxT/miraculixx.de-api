@@ -19,5 +19,9 @@ fun Routing.routingVM() {
         get("stats") {
             VMStatsApi.stats(call)
         }
+
+        get("history") {
+            VMStatsApi.history(call)
+        }
     }
 }

@@ -122,12 +122,14 @@ object SQLVeinminer : DatabaseStructure(Updater.logger, databaseCredentials.vein
         val baseProfiles = HashMap<Int, Int>()
         val enchantProfiles = HashMap<Int, Int>()
         val groups = RangeAccumulator()
+        val builds = HashMap<Triple<Int, Int, Int>, Int>()
         query("SELECT platform, integrated, mc_version, version, enchant_version, base_profile, enchant_profile, group_count FROM vm_server") { rs ->
             servers++
             if (rs.getBoolean(2)) integrated++
             platforms.increment(rs.getInt(1))
             mcVersions.increment(rs.getInt(3))
             versions.increment(rs.getInt(4))
+            builds.merge(Triple(rs.getInt(1), rs.getInt(3), rs.getInt(4)), 1, Int::plus)
             rs.getInt(5).takeUnless { rs.wasNull() }?.let { enchantVersions.increment(it) }
             baseProfiles.increment(rs.getInt(6))
             rs.getInt(7).takeUnless { rs.wasNull() }?.let { enchantProfiles.increment(it) }
@@ -137,12 +139,25 @@ object SQLVeinminer : DatabaseStructure(Updater.logger, databaseCredentials.vein
         // Profile hashes include the scope, so a profile id only ever appears in one of both columns
         val baseSettings = HashMap<String, HashMap<String, Int>>()
         val enchantSettings = HashMap<String, HashMap<String, Int>>()
+        val baseEntries = HashMap<Int, MutableList<Pair<String, String>>>()
         query("SELECT profile_id, key_id, value FROM vm_profile_setting") { rs ->
             val profile = rs.getInt(1)
             val target = if (profile in baseProfiles) baseSettings else if (profile in enchantProfiles) enchantSettings else return@query
             val weight = baseProfiles[profile] ?: enchantProfiles.getValue(profile)
             val key = names[rs.getInt(2)] ?: return@query
-            target.getOrPut(key) { HashMap() }.merge(rs.getString(3) ?: "null", weight, Int::plus)
+            if (target === baseSettings && key in VM_HIDDEN_SETTINGS) return@query
+            val value = rs.getString(3) ?: "null"
+            target.getOrPut(key) { HashMap() }.merge(value, weight, Int::plus)
+            if (target === baseSettings) baseEntries.getOrPut(profile) { ArrayList() } += key to value
+        }
+        // Reports carry explicit values, keys without a documented default use their most common value
+        val defaults = baseSettings.mapValues { (key, counts) -> VM_DEFAULTS[key] ?: counts.maxBy { it.value }.key }
+        val enchantDefaults = enchantSettings.mapValues { (key, counts) -> VM_ENCHANT_DEFAULTS[key] ?: counts.maxBy { it.value }.key }
+        val defaultConfig = baseProfiles.entries.sumOf { (profile, weight) ->
+            if (baseEntries[profile].orEmpty().all { (key, value) -> value == "null" || defaults[key] == value }) weight else 0
+        }
+        val overridesDefault = baseProfiles.entries.sumOf { (profile, weight) ->
+            if (baseEntries[profile].orEmpty().all { (key, value) -> !key.startsWith(VM_OVERRIDE_PREFIX) || value == "null" }) weight else 0
         }
 
         var clients = 0
@@ -170,6 +185,12 @@ object SQLVeinminer : DatabaseStructure(Updater.logger, databaseCredentials.vein
                 versions = versions.named(name),
                 enchantVersions = enchantVersions.named(name),
                 groups = groups.result(),
+                defaultConfig = defaultConfig,
+                overridesDefault = overridesDefault,
+                settingDefaults = defaults.toSortedMap(),
+                enchantDefaults = enchantDefaults.toSortedMap(),
+                builds = builds.map { (key, installs) -> VMBuild(VMPlatform.nameOf(key.first), name(key.second), name(key.third), installs) }
+                    .sortedByDescending { it.installs },
                 settings = baseSettings.toSortedMap().mapValues { it.value.sortedByCount() },
                 enchantSettings = enchantSettings.toSortedMap().mapValues { it.value.sortedByCount() },
             ),
@@ -224,16 +245,20 @@ object SQLVeinminer : DatabaseStructure(Updater.logger, databaseCredentials.vein
     }
 
     /**
-     * Stores the active installs (servers + clients) per Minecraft version for the previous day, run after [cleanup].
+     * Stores the active installs (servers + clients) per Minecraft version for the day [daysAgo] days back, run after [cleanup].
      * Keeps the version string, not the dict id: dict entries are deleted once unused, the history is kept forever.
-     * Idempotent, a rerun on the same day overwrites that day's numbers.
+     * Idempotent, a rerun replaces that day's rows. Returns the number of versions written, null on failure.
      */
-    suspend fun snapshotMcVersions() = lock.withLock {
+    @OptIn(InternalAPI::class)
+    suspend fun snapshotMcVersions(daysAgo: Int = 1): Int? = lock.withLock {
         try {
+            buildStatement("START TRANSACTION").use { it.execute() }
+            // Replaces the day as a whole, versions that are gone since an earlier run must not linger
+            update("DELETE FROM vm_mc_history WHERE day = CURDATE() - INTERVAL $daysAgo DAY")
             val versions = update(
                 """
                     INSERT INTO vm_mc_history (day, mc_version, installs)
-                    SELECT CURDATE() - INTERVAL 1 DAY, d.value, SUM(used.installs)
+                    SELECT CURDATE() - INTERVAL $daysAgo DAY, d.value, SUM(used.installs)
                     FROM (
                         SELECT mc_version, COUNT(*) AS installs FROM vm_server GROUP BY mc_version
                         UNION ALL
@@ -244,10 +269,32 @@ object SQLVeinminer : DatabaseStructure(Updater.logger, databaseCredentials.vein
                     ON DUPLICATE KEY UPDATE installs = VALUES(installs)
                 """.trimIndent()
             )
-            logger.info("VM Minecraft version history updated ({} affected rows)", versions)
+            buildStatement("COMMIT").use { it.execute() }
+            logger.info("VM Minecraft version history updated ({} versions, {} days ago)", versions, daysAgo)
+            versions
         } catch (exception: Exception) {
+            runCatching { buildStatement("ROLLBACK").use { it.execute() } }
             logger.error("VM Minecraft version history failed", exception)
+            null
         }
+    }
+
+    /** Active installs per Minecraft version and day, only days with a snapshot are listed so gaps never read as drops */
+    @OptIn(InternalAPI::class)
+    suspend fun fetchMcHistory(days: Int): VMHistoryResponse = lock.withLock {
+        val byDay = sortedMapOf<String, HashMap<String, Int>>()
+        buildStatement("SELECT day, mc_version, installs FROM vm_mc_history WHERE day >= CURDATE() - INTERVAL ? DAY").use { statement ->
+            statement.setInt(1, days)
+            statement.executeQuery().use { rs -> while (rs.next()) byDay.getOrPut(rs.getDate(1).toLocalDate().toString()) { HashMap() }[rs.getString(2)] = rs.getInt(3) }
+        }
+        val latest = byDay.values.lastOrNull().orEmpty()
+        val versions = byDay.values.flatMapTo(HashSet()) { it.keys }
+            .sortedWith(compareByDescending<String> { latest[it] ?: 0 }.thenByDescending { version -> byDay.values.sumOf { it[version] ?: 0 } })
+        VMHistoryResponse(
+            generatedAt = Instant.now().toString(),
+            days = byDay.keys.toList(),
+            versions = versions.map { version -> VMHistorySeries(version, byDay.values.map { it[version] ?: 0 }) },
+        )
     }
 
     @OptIn(InternalAPI::class)

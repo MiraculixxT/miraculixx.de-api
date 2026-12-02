@@ -139,7 +139,7 @@ object ProjectsApi {
         call.respond(payload)
     }
 
-    private suspend fun current(): MinecraftProjects? {
+    suspend fun current(): MinecraftProjects? {
         if (System.currentTimeMillis() < nextRefresh) return cached
         return lock.withLock {
             if (System.currentTimeMillis() < nextRefresh) return@withLock cached

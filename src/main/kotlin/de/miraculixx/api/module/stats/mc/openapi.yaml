@@ -1,0 +1,114 @@
+openapi: 3.0.3
+info:
+  title: Minecraft project downloads
+  version: 1.0.0
+  description: |
+    Daily Modrinth downloads of every publicly listed owned project, pulled from Modrinth's analytics (POST /v3/analytics)
+    once per hour and held in memory. Days are UTC, the last day is today and still partial.
+    A download counts for the newest Minecraft version its file version supports (Modrinth's own game_version is
+    missing for almost every download). "unknown" only remains for deleted file versions.
+servers:
+  - url: https://api.miraculixx.de
+paths:
+  /stats/mc/downloads:
+    get:
+      summary: Downloads over time (cached, refreshed hourly)
+      parameters:
+        - { name: days, in: query, schema: { type: integer, enum: [7, 30, 90, 180, 365], default: 90 } }
+        - { name: gameVersion, in: query, description: Only downloads for this Minecraft version, "all" or empty = no filter, schema: { type: string } }
+        - { name: project, in: query, description: 'Modrinth project id or slug, up to 10 comma separated ones are combined. Omitted = all projects', schema: { type: string } }
+        - { name: groupBy, in: query, schema: { type: string, enum: [project, gameVersion], default: project } }
+      responses:
+        '200':
+          description: One series per project or Minecraft version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Downloads' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /stats/mc/rail:
+    get:
+      summary: Projects (Modrinth slugs) listed in the frontend's project rail, in order (cached 1 minute)
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Rail' }
+    put:
+      summary: Admin only, replaces the rail list. Stored in config/mc-stats.json
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Rail' }
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Rail' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { description: Not an admin }
+  /stats/mc/recalc:
+    post:
+      summary: Admin only. Writes today's Minecraft version usage snapshot (replacing an earlier one of today) and reloads the Modrinth analytics, synchronous (up to ~2 minutes)
+      responses:
+        '200': { description: Plain text summary of both steps }
+        '401': { description: Not an admin }
+        '409': { description: A recalculation is already running }
+components:
+  responses:
+    Error:
+      description: Error envelope
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: object
+                properties:
+                  code: { type: string, example: invalid_query }
+                  message: { type: string }
+  schemas:
+    Count:
+      type: object
+      properties:
+        key: { type: string, example: '1.21.4' }
+        downloads: { type: integer, format: int64 }
+    Series:
+      type: object
+      required: [key, name, total, points]
+      properties:
+        key: { type: string, description: Project id or Minecraft version ("unknown" when Modrinth has none) }
+        name: { type: string }
+        slug: { type: string, description: Only for groupBy=project }
+        icon: { type: string, description: Only for groupBy=project }
+        total: { type: integer, format: int64 }
+        points: { type: array, items: { type: integer, format: int64 }, description: One per day starting at from }
+    Downloads:
+      type: object
+      properties:
+        generatedAt: { type: string, format: date-time }
+        from: { type: string, format: date }
+        to: { type: string, format: date }
+        total: { type: integer, format: int64 }
+        gameVersions:
+          type: array
+          description: Downloads per Minecraft version over the range for the selected project scope, ignoring gameVersion. Sorted descending.
+          items: { $ref: '#/components/schemas/Count' }
+        platforms:
+          type: array
+          description: |
+            Downloads per platform family over the range for the selected project scope, ignoring gameVersion. Sorted descending.
+            A file counts for the first matching family: neoforge, forge, fabric (incl. quilt), paper (incl. purpur, folia, spigot, bukkit),
+            velocity, bungeecord (incl. waterfall), datapack, vanilla. Otherwise its first loader, "unknown" for deleted file versions.
+          items: { $ref: '#/components/schemas/Count' }
+        series:
+          type: array
+          description: Sorted by total descending, empty series are omitted
+          items: { $ref: '#/components/schemas/Series' }
+    Rail:
+      type: object
+      required: [visible]
+      properties:
+        visible: { type: array, maxItems: 50, items: { type: string, example: veinminer } }

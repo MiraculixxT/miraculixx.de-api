@@ -3,20 +3,33 @@ package de.miraculixx.api.routes
 import de.miraculixx.api.data.Authentication
 import de.miraculixx.api.module.stats.ig.IGStatsApi
 import de.miraculixx.api.module.stats.Updater
+import de.miraculixx.api.module.stats.mc.MCStatsApi
 import de.miraculixx.api.module.stats.ig.IGStatsCache
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.request.header
 import io.ktor.server.response.respond
 import io.ktor.server.routing.get
 import io.ktor.server.routing.Routing
+import io.ktor.server.routing.RoutingContext
 import io.ktor.server.routing.post
+import io.ktor.server.routing.put
 import io.ktor.server.routing.route
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
+private val admins = listOf(341998118574751745)
+
+private suspend fun RoutingContext.isStatsAdmin(): Boolean {
+    val session = call.request.header("Authorization")?.let { Authentication.getSession(it) }
+    if (session == null || !admins.contains(session.id)) {
+        respondUnauthorized()
+        return false
+    }
+    return true
+}
+
 fun Routing.routingStats() {
-    val admins = listOf(341998118574751745)
     route("stats") {
 
         get("admin") {
@@ -73,6 +86,28 @@ fun Routing.routingStats() {
 
             get("games/history") {
                 IGStatsApi.history(call)
+            }
+        }
+
+        route("mc") {
+            get("downloads") {
+                MCStatsApi.downloads(call)
+            }
+
+            get("rail") {
+                MCStatsApi.rail(call)
+            }
+
+            put("rail") {
+                if (!isStatsAdmin()) return@put
+                MCStatsApi.saveRail(call)
+            }
+
+            // Synchronous, the Modrinth reload can take up to two minutes
+            post("recalc") {
+                if (!isStatsAdmin()) return@post
+                if (Updater.isRecalculating) return@post call.respond(HttpStatusCode.Conflict, "A recalculation is already running")
+                call.respond(HttpStatusCode.OK, Updater.recalcMcToday())
             }
         }
     }

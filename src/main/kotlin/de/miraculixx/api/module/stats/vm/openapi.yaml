@@ -45,6 +45,19 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Stats' }
         '503': { $ref: '#/components/responses/Error' }
+  /vm/metrics/history:
+    get:
+      summary: Active installs (servers + clients) per Minecraft version and day (cached 1 hour, reset after the daily snapshot)
+      parameters:
+        - { name: days, in: query, schema: { type: integer, enum: [30, 90, 180, 365, 3650], default: 365 } }
+      responses:
+        '200':
+          description: Only days with a snapshot are listed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/History' }
+        '400': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
 components:
   responses:
     Error:
@@ -113,6 +126,19 @@ components:
       type: object
       description: key -> raw value ("null" = unset) -> installs. Percentage base is the sum of one key's values, older versions may lack a key.
       additionalProperties: { $ref: '#/components/schemas/Counts' }
+    History:
+      type: object
+      properties:
+        generatedAt: { type: string, format: date-time }
+        days: { type: array, items: { type: string, format: date } }
+        versions:
+          type: array
+          description: Sorted by installs on the latest day
+          items:
+            type: object
+            properties:
+              version: { type: string, example: '1.21.4' }
+              installs: { type: array, items: { type: integer }, description: Aligned to days, 0 = not seen that day }
     Stats:
       type: object
       properties:
@@ -127,6 +153,20 @@ components:
             versions: { $ref: '#/components/schemas/Counts' }
             enchantVersions: { $ref: '#/components/schemas/Counts' }
             groups: { $ref: '#/components/schemas/Range' }
+            defaultConfig: { type: integer, description: Servers whose every base setting is unset or equals its default (settingDefaults) }
+            overridesDefault: { type: integer, description: 'Servers that set none of the client.overrides.* settings' }
+            settingDefaults: { type: object, additionalProperties: { type: string }, description: 'key -> default value: documented VeinMiner default, otherwise the most common value' }
+            enchantDefaults: { type: object, additionalProperties: { type: string }, description: Same for the enchantment addon }
+            builds:
+              type: array
+              description: Servers per platform, Minecraft version and VeinMiner version, sorted by installs descending
+              items:
+                type: object
+                properties:
+                  platform: { type: string, example: fabric }
+                  mcVersion: { type: string, example: '1.21.4' }
+                  version: { type: string, example: '2.14.1' }
+                  installs: { type: integer }
             settings: { $ref: '#/components/schemas/SettingCounts' }
             enchantSettings: { $ref: '#/components/schemas/SettingCounts' }
         clients:

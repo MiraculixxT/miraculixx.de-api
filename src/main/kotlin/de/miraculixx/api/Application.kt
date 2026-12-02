@@ -6,6 +6,7 @@ import de.miraculixx.api.routes.configureRouting
 import de.miraculixx.api.module.stats.Updater
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.*
@@ -32,6 +33,8 @@ val client = HttpClient(CIO) {
     install(ContentNegotiation) {
         json(json)
     }
+    // No defaults, requests keep CIO's 15 s unless they set their own timeout (slow upstreams like Modrinth analytics)
+    install(HttpTimeout)
 }
 
 fun main(args: Array<String>) {

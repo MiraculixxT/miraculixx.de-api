@@ -3,6 +3,8 @@ package de.miraculixx.api.module.stats
 import de.miraculixx.api.module.stats.ig.Gathering
 import de.miraculixx.api.module.stats.ig.IGStatsApi
 import de.miraculixx.api.module.stats.ig.SQLInstant
+import de.miraculixx.api.module.stats.mc.MCStatsApi
+import de.miraculixx.api.module.stats.mc.ModrinthAnalytics
 import de.miraculixx.api.module.stats.vm.SQLVeinminer
 import de.miraculixx.api.module.stats.vm.VMIngest
 import de.miraculixx.api.module.stats.vm.VMStatsCache
@@ -21,6 +23,7 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
 
 object Updater {
     val logger = LoggerFactory.getLogger("Stats")
@@ -47,6 +50,19 @@ object Updater {
                     logger.error(">> IG rollup backfill failed", exception)
                 }
                 warmCache()
+            }
+        }
+
+        // Modrinth analytics live in memory only, refreshed hourly and served from cache in between
+        schedulerScope.launch {
+            while (isActive) {
+                val refreshed = try {
+                    ModrinthAnalytics.refresh().also { if (it) MCStatsApi.warmDefaults() }
+                } catch (exception: Exception) {
+                    logger.error(">> Modrinth analytics refresh failed", exception)
+                    false
+                }
+                delay(if (refreshed) 60.minutes else 5.minutes)
             }
         }
 
@@ -87,6 +103,25 @@ object Updater {
         } catch (exception: Throwable) {
             logger.error(">> VM metrics cleanup failed", exception)
         }
+    }
+
+    private val recalcLock = Mutex()
+    val isRecalculating get() = recalcLock.isLocked
+
+    /** Admin: snapshot today's Minecraft version usage (replacing an earlier one of today) and reload the Modrinth analytics */
+    suspend fun recalcMcToday(): String = recalcLock.withLock {
+        val versions = SQLVeinminer.snapshotMcVersions(daysAgo = 0)
+        VMStatsCache.invalidate()
+        val refreshed = try {
+            ModrinthAnalytics.refresh().also { if (it) MCStatsApi.warmDefaults() }
+        } catch (exception: Exception) {
+            logger.error(">> Modrinth analytics refresh failed", exception)
+            false
+        }
+        listOf(
+            versions?.let { "Usage snapshot of today written ($it Minecraft versions)" } ?: "Usage snapshot failed, see the server log",
+            if (refreshed) "Modrinth analytics reloaded" else "Modrinth analytics reload failed, the last data stays served",
+        ).joinToString(". ")
     }
 
     private suspend fun compactAndWarm() {
