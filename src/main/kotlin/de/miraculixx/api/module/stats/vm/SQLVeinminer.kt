@@ -1,18 +1,13 @@
 package de.miraculixx.api.module.stats.vm
 
-import de.miraculixx.api.data.databaseCredentials
-import de.miraculixx.api.module.stats.DatabaseStructure
-import de.miraculixx.api.module.stats.Updater
+import de.miraculixx.api.module.stats.metrics.MetricsDatabase
+import de.miraculixx.api.module.stats.metrics.MetricsHistorySeries
 import io.ktor.utils.io.InternalAPI
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.security.MessageDigest
-import java.sql.PreparedStatement
-import java.sql.ResultSet
 import java.sql.Types
 import java.time.Instant
 import java.util.HexFormat
-import kotlin.math.round
 
 private val hex = HexFormat.of()
 
@@ -22,20 +17,24 @@ internal fun vmProfileHash(scope: Int, settings: Map<String, String?>): String {
     return hex.formatHex(MessageDigest.getInstance("MD5").digest(canonical.encodeToByteArray()))
 }
 
-object SQLVeinminer : DatabaseStructure(Updater.logger, databaseCredentials.veinminer) {
+object SQLVeinminer : MetricsDatabase("vm", 3) {
     private const val DICT_MC = 0
     private const val DICT_VERSION = 1
     private const val DICT_KEY = 2
     private const val SCOPE_BASE = 0
     private const val SCOPE_ENCHANT = 1
-    private const val IN_CHUNK = 500
-    private const val DELETE_CHUNK = 10_000
     private const val MAX_CACHED_PROFILES = 200_000
 
-    // All statements share one connection, transactions must never interleave
-    private val lock = Mutex()
-    private val dictCache = List(3) { HashMap<String, Int>() }
     private val profileCache = HashMap<String, Int>()
+
+    override fun beforeTransaction() {
+        if (profileCache.size > MAX_CACHED_PROFILES) profileCache.clear()
+    }
+
+    override fun clearCaches() {
+        super.clearCaches()
+        profileCache.clear()
+    }
 
     @OptIn(InternalAPI::class)
     suspend fun saveServers(rows: List<VMServerRow>) = transaction("servers", rows.size) {
@@ -109,8 +108,7 @@ object SQLVeinminer : DatabaseStructure(Updater.logger, databaseCredentials.vein
 
     /** Streams every install once and aggregates in memory, no secondary index is needed for reads */
     suspend fun fetchStats(): VMStatsResponse = lock.withLock {
-        val names = HashMap<Int, String>()
-        query("SELECT id, value FROM vm_dict") { names[it.getInt(1)] = it.getString(2) }
+        val names = dictNames()
         val name = { id: Int -> names[id] ?: "unknown" }
 
         var servers = 0
@@ -206,7 +204,6 @@ object SQLVeinminer : DatabaseStructure(Updater.logger, databaseCredentials.vein
     }
 
     /** Deletes installs unseen for [keepDays] days, then every profile and dictionary entry nothing references anymore */
-    @OptIn(InternalAPI::class)
     suspend fun cleanup(keepDays: Int = 30) = lock.withLock {
         try {
             val installs = listOf("vm_server", "vm_client").sumOf { table ->
@@ -249,13 +246,11 @@ object SQLVeinminer : DatabaseStructure(Updater.logger, databaseCredentials.vein
      * Keeps the version string, not the dict id: dict entries are deleted once unused, the history is kept forever.
      * Idempotent, a rerun replaces that day's rows. Returns the number of versions written, null on failure.
      */
-    @OptIn(InternalAPI::class)
     suspend fun snapshotMcVersions(daysAgo: Int = 1): Int? = lock.withLock {
-        try {
-            buildStatement("START TRANSACTION").use { it.execute() }
+        lockedTransaction("Minecraft version history") {
             // Replaces the day as a whole, versions that are gone since an earlier run must not linger
             update("DELETE FROM vm_mc_history WHERE day = CURDATE() - INTERVAL $daysAgo DAY")
-            val versions = update(
+            update(
                 """
                     INSERT INTO vm_mc_history (day, mc_version, installs)
                     SELECT CURDATE() - INTERVAL $daysAgo DAY, d.value, SUM(used.installs)
@@ -269,14 +264,7 @@ object SQLVeinminer : DatabaseStructure(Updater.logger, databaseCredentials.vein
                     ON DUPLICATE KEY UPDATE installs = VALUES(installs)
                 """.trimIndent()
             )
-            buildStatement("COMMIT").use { it.execute() }
-            logger.info("VM Minecraft version history updated ({} versions, {} days ago)", versions, daysAgo)
-            versions
-        } catch (exception: Exception) {
-            runCatching { buildStatement("ROLLBACK").use { it.execute() } }
-            logger.error("VM Minecraft version history failed", exception)
-            null
-        }
+        }?.also { logger.info("VM Minecraft version history updated ({} versions, {} days ago)", it, daysAgo) }
     }
 
     /** Active installs per Minecraft version and day, only days with a snapshot are listed so gaps never read as drops */
@@ -293,54 +281,8 @@ object SQLVeinminer : DatabaseStructure(Updater.logger, databaseCredentials.vein
         VMHistoryResponse(
             generatedAt = Instant.now().toString(),
             days = byDay.keys.toList(),
-            versions = versions.map { version -> VMHistorySeries(version, byDay.values.map { it[version] ?: 0 }) },
+            versions = versions.map { version -> MetricsHistorySeries(version, byDay.values.map { it[version] ?: 0 }) },
         )
-    }
-
-    @OptIn(InternalAPI::class)
-    private suspend fun transaction(name: String, size: Int, block: suspend () -> Unit): Boolean = lock.withLock {
-        if (profileCache.size > MAX_CACHED_PROFILES) profileCache.clear()
-        buildStatement("START TRANSACTION").use { it.execute() }
-        try {
-            block()
-            buildStatement("COMMIT").use { it.execute() }
-            true
-        } catch (exception: Exception) {
-            runCatching { buildStatement("ROLLBACK").use { it.execute() } }
-            clearCaches() // Ids resolved inside the rolled back transaction no longer exist
-            logger.error("VM save of {} {} failed", size, name, exception)
-            false
-        }
-    }
-
-    @OptIn(InternalAPI::class)
-    private suspend fun resolveDict(type: Int, values: Collection<String>): Map<String, Int> {
-        val cache = dictCache[type]
-        val missing = values.filterTo(HashSet()) { it !in cache }
-        if (missing.isEmpty()) return cache
-        selectDict(type, missing)
-        val absent = missing.filter { it !in cache }
-        if (absent.isNotEmpty()) {
-            buildStatement("INSERT IGNORE INTO vm_dict (type, value) VALUES (?, ?)").use { statement ->
-                absent.forEach {
-                    statement.setInt(1, type)
-                    statement.setString(2, it)
-                    statement.addBatch()
-                }
-                statement.executeBatch()
-            }
-            selectDict(type, absent)
-        }
-        return cache
-    }
-
-    @OptIn(InternalAPI::class)
-    private suspend fun selectDict(type: Int, values: Collection<String>) = values.chunked(IN_CHUNK).forEach { chunk ->
-        buildStatement("SELECT id, value FROM vm_dict WHERE type = ? AND value IN (${chunk.joinToString(",") { "?" }})").use { statement ->
-            statement.setInt(1, type)
-            chunk.forEachIndexed { index, value -> statement.setString(index + 2, value) }
-            statement.executeQuery().use { rs -> while (rs.next()) dictCache[type][rs.getString(2)] = rs.getInt(1) }
-        }
     }
 
     /** Returns the profile id for every entry, aligned to [settings] */
@@ -385,59 +327,5 @@ object SQLVeinminer : DatabaseStructure(Updater.logger, databaseCredentials.vein
             chunk.forEachIndexed { index, hash -> statement.setBytes(index + 1, hex.parseHex(hash)) }
             statement.executeQuery().use { rs -> while (rs.next()) profileCache[hex.formatHex(rs.getBytes(2))] = rs.getInt(1) }
         }
-    }
-
-    @OptIn(InternalAPI::class)
-    private suspend fun query(sql: String, row: (ResultSet) -> Unit) = buildStatement(sql).use { statement ->
-        statement.fetchSize = 10_000
-        statement.executeQuery().use { rs -> while (rs.next()) row(rs) }
-    }
-
-    @OptIn(InternalAPI::class)
-    private suspend fun update(sql: String): Int = buildStatement(sql).use { it.executeUpdate() }
-
-    private suspend fun deleteChunked(sql: String): Int {
-        var total = 0
-        while (true) {
-            val removed = update(sql)
-            total += removed
-            if (removed < DELETE_CHUNK) return total
-        }
-    }
-
-    private fun clearCaches() {
-        dictCache.forEach { it.clear() }
-        profileCache.clear()
-    }
-
-    private fun PreparedStatement.setNullableInt(index: Int, value: Int?) =
-        if (value == null) setNull(index, Types.INTEGER) else setInt(index, value)
-
-    private fun HashMap<Int, Int>.increment(key: Int) {
-        merge(key, 1, Int::plus)
-    }
-
-    private fun Map<Int, Int>.named(name: (Int) -> String): Map<String, Int> {
-        val named = HashMap<String, Int>()
-        forEach { (key, count) -> named.merge(name(key), count, Int::plus) }
-        return named.sortedByCount()
-    }
-
-    private fun Map<String, Int>.sortedByCount() = entries.sortedByDescending { it.value }.associate { it.key to it.value }
-
-    private class RangeAccumulator {
-        private var min = Int.MAX_VALUE
-        private var max = 0
-        private var sum = 0L
-        private var count = 0
-
-        fun add(value: Int) {
-            if (value < min) min = value
-            if (value > max) max = value
-            sum += value
-            count++
-        }
-
-        fun result() = if (count == 0) VMRange(0, 0, 0.0) else VMRange(min, max, round(sum * 100.0 / count) / 100)
     }
 }

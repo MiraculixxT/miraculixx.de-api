@@ -6,10 +6,11 @@ info:
     Reports from the Veinminer mod (servers incl. singleplayer) and the veinminer-client addon.
     One snapshot per install, no history. Installs unseen for 30 days are deleted.
     Reports are buffered and written in batches every 15 seconds, so they show up in /stats after the next cache refresh (1 hour).
+    The legacy paths /vm/metrics/* serve the same handlers until every released Veinminer build reports to /metrics/vm/*.
 servers:
   - url: https://api.miraculixx.de
 paths:
-  /vm/metrics/server:
+  /metrics/vm/server:
     post:
       summary: Report a server snapshot
       requestBody:
@@ -22,7 +23,7 @@ paths:
         '400': { $ref: '#/components/responses/Error' }
         '411': { $ref: '#/components/responses/Error' }
         '413': { $ref: '#/components/responses/Error' }
-  /vm/metrics/client:
+  /metrics/vm/client:
     post:
       summary: Report a client snapshot
       requestBody:
@@ -35,7 +36,7 @@ paths:
         '400': { $ref: '#/components/responses/Error' }
         '411': { $ref: '#/components/responses/Error' }
         '413': { $ref: '#/components/responses/Error' }
-  /vm/metrics/stats:
+  /metrics/vm/stats:
     get:
       summary: Aggregated stats over all active installs (cached 1 hour)
       responses:
@@ -45,7 +46,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Stats' }
         '503': { $ref: '#/components/responses/Error' }
-  /vm/metrics/history:
+  /metrics/vm/history:
     get:
       summary: Active installs (servers + clients) per Minecraft version and day (cached 1 hour, reset after the daily snapshot)
       parameters:

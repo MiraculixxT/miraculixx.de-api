@@ -5,8 +5,10 @@ import de.miraculixx.api.module.stats.ig.IGStatsApi
 import de.miraculixx.api.module.stats.ig.SQLInstant
 import de.miraculixx.api.module.stats.mc.MCStatsApi
 import de.miraculixx.api.module.stats.mc.ModrinthAnalytics
+import de.miraculixx.api.module.stats.mch.MCHStatsCache
+import de.miraculixx.api.module.stats.mch.SQLChallenge
+import de.miraculixx.api.module.stats.metrics.MetricsIngest
 import de.miraculixx.api.module.stats.vm.SQLVeinminer
-import de.miraculixx.api.module.stats.vm.VMIngest
 import de.miraculixx.api.module.stats.vm.VMStatsCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,7 +42,7 @@ object Updater {
         }
 
         SQLInstant
-        VMIngest.start(schedulerScope)
+        MetricsIngest.start(schedulerScope)
 
         schedulerScope.launch {
             jobLock.withLock {
@@ -78,6 +80,7 @@ object Updater {
 
                 runFullUpdate()
                 runVMCleanup()
+                runMCHCleanup()
             }
         }
     }
@@ -105,6 +108,16 @@ object Updater {
         }
     }
 
+    private suspend fun runMCHCleanup() {
+        try {
+            SQLChallenge.cleanup()
+            SQLChallenge.snapshot()
+            MCHStatsCache.invalidate()
+        } catch (exception: Throwable) {
+            logger.error(">> MCH metrics cleanup failed", exception)
+        }
+    }
+
     private val recalcLock = Mutex()
     val isRecalculating get() = recalcLock.isLocked
 
@@ -112,6 +125,8 @@ object Updater {
     suspend fun recalcMcToday(): String = recalcLock.withLock {
         val versions = SQLVeinminer.snapshotMcVersions(daysAgo = 0)
         VMStatsCache.invalidate()
+        val mchVersions = runCatching { SQLChallenge.snapshot(daysAgo = 0) }.onFailure { logger.error(">> MCH snapshot failed", it) }.getOrNull()
+        MCHStatsCache.invalidate()
         val refreshed = try {
             ModrinthAnalytics.refresh().also { if (it) MCStatsApi.warmDefaults() }
         } catch (exception: Exception) {
@@ -120,6 +135,7 @@ object Updater {
         }
         listOf(
             versions?.let { "Usage snapshot of today written ($it Minecraft versions)" } ?: "Usage snapshot failed, see the server log",
+            mchVersions?.let { "MChallenge snapshot of today written ($it Minecraft versions)" } ?: "MChallenge snapshot failed, see the server log",
             if (refreshed) "Modrinth analytics reloaded" else "Modrinth analytics reload failed, the last data stays served",
         ).joinToString(". ")
     }

@@ -1,0 +1,158 @@
+openapi: 3.0.3
+info:
+  title: MChallenge anonymous metrics
+  version: 1.0.0
+  description: |
+    Daily reports from the MChallenge plugin. One snapshot per install (overwritten), installs unseen for 30 days are deleted.
+    Usage (starts, minutes) is a delta since the install's previous report and is summed into daily and all time totals, both kept forever.
+    Reports are buffered and written in batches every 15 seconds, so they show up in /stats after the next cache refresh (1 hour).
+servers:
+  - url: https://api.miraculixx.de
+paths:
+  /metrics/mch/server:
+    post:
+      summary: Report a server snapshot
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ServerReport' }
+      responses:
+        '204': { description: Accepted }
+        '400': { $ref: '#/components/responses/Error' }
+        '411': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+  /metrics/mch/stats:
+    get:
+      summary: Aggregated stats over all active installs (cached 1 hour)
+      responses:
+        '200':
+          description: Counts, the frontend derives percentages
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Stats' }
+        '503': { $ref: '#/components/responses/Error' }
+  /metrics/mch/history:
+    get:
+      summary: Active installs per Minecraft version and per challenge usage per day (cached 1 hour, reset after the daily snapshot)
+      parameters:
+        - { name: days, in: query, schema: { type: integer, enum: [30, 90, 180, 365, 3650], default: 365 } }
+      responses:
+        '200':
+          description: Only days with a snapshot are listed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/History' }
+        '400': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+components:
+  responses:
+    Error:
+      description: Error envelope
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: object
+                properties:
+                  code: { type: string, example: invalid_body }
+                  message: { type: string }
+  schemas:
+    Version:
+      type: string
+      pattern: '^[0-9A-Za-z.+_-]{1,32}$'
+    ChallengeReport:
+      type: object
+      properties:
+        active: { type: boolean, default: false, description: Enabled in the GUI }
+        starts: { type: integer, minimum: 0, default: 0, description: Since the previous report, clamped at 100000 }
+        minutes: { type: integer, minimum: 0, default: 0, description: Running time since the previous report, clamped at 1000000 }
+    ServerReport:
+      type: object
+      required: [id, platform, mcVersion, version, keyConnected]
+      properties:
+        id: { type: string, pattern: '^[0-9a-fA-F]{16}$', description: Random 64 bit id, generated once per install }
+        platform: { type: string, pattern: '^[A-Za-z0-9_-]{1,32}$', description: Server software name, stored lowercase, example paper }
+        mcVersion: { $ref: '#/components/schemas/Version' }
+        version: { $ref: '#/components/schemas/Version' }
+        keyConnected: { type: boolean, description: MUtils account connected }
+        addons: { type: integer, minimum: 0, default: 0, description: Registered addon challenges, never named }
+        challenges:
+          type: object
+          maxProperties: 128
+          description: Challenge enum name -> state, only active or used challenges are sent
+          additionalProperties: { $ref: '#/components/schemas/ChallengeReport' }
+          example: { FLY: { active: true, starts: 3, minutes: 95 } }
+    Counts:
+      type: object
+      additionalProperties: { type: integer }
+      description: Sorted by count descending
+    Usage:
+      type: object
+      description: active = installs right now, the rest sums up the last usageDays days of reports
+      properties:
+        active: { type: integer }
+        played: { type: integer, description: Reports with any start or play time (installs x days) }
+        starts: { type: integer, format: int64 }
+        minutes: { type: integer, format: int64 }
+    Total:
+      type: object
+      description: Every report ever received, keyed and free combined, never expires
+      properties:
+        played: { type: integer, format: int64 }
+        starts: { type: integer, format: int64 }
+        minutes: { type: integer, format: int64 }
+        since: { type: string, format: date, description: First day with usage }
+    Stats:
+      type: object
+      properties:
+        generatedAt: { type: string, format: date-time }
+        usageDays: { type: integer, example: 30 }
+        servers:
+          type: object
+          properties:
+            total: { type: integer }
+            keyed: { type: integer, description: Servers with a connected MUtils account }
+            platforms: { $ref: '#/components/schemas/Counts' }
+            mcVersions: { $ref: '#/components/schemas/Counts' }
+            versions: { $ref: '#/components/schemas/Counts' }
+            addons:
+              type: object
+              properties: { min: { type: integer }, max: { type: integer }, avg: { type: number } }
+            withAddons: { type: integer }
+        challenges:
+          type: array
+          description: Sorted by active installs descending
+          items:
+            type: object
+            properties:
+              key: { type: string, example: FLY }
+              keyed: { $ref: '#/components/schemas/Usage' }
+              free: { $ref: '#/components/schemas/Usage' }
+              allTime: { $ref: '#/components/schemas/Total' }
+    History:
+      type: object
+      properties:
+        generatedAt: { type: string, format: date-time }
+        days: { type: array, items: { type: string, format: date } }
+        versions:
+          type: array
+          description: Sorted by installs on the latest day
+          items:
+            type: object
+            properties:
+              version: { type: string, example: '26.3' }
+              installs: { type: array, items: { type: integer }, description: Aligned to days }
+        challenges:
+          type: array
+          description: Keyed and free combined, aligned to days, sorted by active installs on the latest day
+          items:
+            type: object
+            properties:
+              key: { type: string }
+              active: { type: array, items: { type: integer } }
+              played: { type: array, items: { type: integer } }
+              starts: { type: array, items: { type: integer, format: int64 } }
+              minutes: { type: array, items: { type: integer, format: int64 } }

@@ -19,7 +19,7 @@ fun Application.configureLimiting() {
 
     install(RateLimiting) {
         // Mod reports share one caller key behind a proxy (same host + Java user agent), they are buffered and deduplicated instead
-        excludePaths = setOf(Regex("vm/metrics/(server|client)"))
+        excludePaths = setOf(Regex("(vm/metrics|metrics/vm)/(server|client)"), Regex("metrics/mch/server"))
         rateLimiter {
             type = TokenBucket::class
             capacity = 100

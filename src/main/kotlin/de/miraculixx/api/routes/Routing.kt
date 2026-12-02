@@ -22,6 +22,6 @@ fun Application.configureRouting() {
         routingStats()
         routingWorlds()
         routingProjects()
-        routingVM()
+        routingMetrics()
     }
 }

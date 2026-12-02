@@ -1,6 +1,8 @@
 package de.miraculixx.api.data
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonNames
 
 @Serializable
 data class APIKeys(
@@ -17,8 +19,10 @@ data class DatabaseCredentials(
     val url: String = "<url>"
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class DatabaseConfig(
     val instant_gaming: DatabaseCredentials = DatabaseCredentials(),
-    val veinminer: DatabaseCredentials = DatabaseCredentials()
+    /** Shared by every metrics project, tables are prefixed per project. Old configs still name it veinminer */
+    @JsonNames("veinminer") val metrics: DatabaseCredentials = DatabaseCredentials()
 )
